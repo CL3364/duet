@@ -33,8 +33,13 @@ if it violates it.
 
 ```bash
 ~/.claude/skills/duet/bin/duet init     # builds ~/.duet/codex-home, copies auth from ~/.codex
-~/.claude/skills/duet/bin/duet status   # verify "ready"
+~/.claude/skills/duet/bin/duet status   # verify "ready — <account>"
 ```
+
+`status` names the OpenAI account the isolated home is signed into. That home
+keeps its own `auth.json` across wipes, so it does not follow a `codex login`
+in `~/.codex` — if `status` names the wrong account, run `duet init
+--refresh-auth` to recopy.
 
 `status` prints the exact remediation when auth is missing: `duet init` if
 credentials are available in `~/.codex`, otherwise a direct login command for

@@ -68,11 +68,14 @@ nowhere; the relay is one local Python file.
 ```bash
 git clone https://github.com/CL3364/duet.git ~/.claude/skills/duet
 ~/.claude/skills/duet/bin/duet init
-~/.claude/skills/duet/bin/duet status     # expect: ready
+~/.claude/skills/duet/bin/duet status     # expect: ready — <your account>
 ```
 
 `init` creates `~/.duet/codex-home` — an isolated Codex home — and copies your
-Codex credentials into it. If `status` says `NO AUTH`, run the exact command it
+Codex credentials into it. `status` names the account those credentials belong
+to; the isolated home keeps them across wipes and does not follow a later
+`codex login` in `~/.codex`, so switch accounts with `duet init
+--refresh-auth`. If `status` says `NO AUTH`, run the exact command it
 prints: `duet init` when existing `~/.codex` credentials can be copied, or a
 direct login against the isolated home when this machine has no Codex login:
 

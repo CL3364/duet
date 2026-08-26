@@ -17,6 +17,7 @@ only durable record is local files in the repo. Nothing is ever sent to Codex
 cloud; exec-mode CLI sessions do not appear in the ChatGPT web UI.
 """
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -1012,9 +1013,26 @@ def codex_login_command():
     return f"CODEX_HOME={shlex.quote(str(CODEX_HOME))} codex login"
 
 
+def codex_account():
+    """Which OpenAI account the isolated home is signed into. Read from the
+    id_token's unverified payload — display only, never a trust decision.
+    Empty for API-key auth, which carries no id_token."""
+    try:
+        tokens = json.loads((CODEX_HOME / "auth.json").read_text())["tokens"]
+        payload = tokens["id_token"].split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return claims.get("email") or ""
+    except Exception:
+        return ""
+
+
 def auth_status():
     if (CODEX_HOME / "auth.json").exists():
-        return "ready"
+        # name the account: the isolated home can silently lag ~/.codex after
+        # a login switch, and a wrong-account run looks identical otherwise.
+        who = codex_account()
+        return f"ready — {who}" if who else "ready"
     if (REAL_CODEX_HOME / "auth.json").exists():
         return "NO AUTH — run duet init"
     return f"NO AUTH — run: {codex_login_command()}"
