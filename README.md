@@ -31,7 +31,10 @@ entries cross the bridge.
 ## What makes it different from "ask two models"
 
 Every rule below is enforced by the relay in `bin/duet`, so a model cannot
-comply-in-spirit and drift anyway:
+comply-in-spirit and drift anyway. (**Territory** — designer owns the design,
+engineer owns the code — is the one rule carried by the prompts rather than the
+relay: it is a convention both sides are told to keep, not a check. Review the
+diff if it matters to you.)
 
 | Guard | What it stops |
 | --- | --- |
@@ -42,7 +45,6 @@ comply-in-spirit and drift anyway:
 | **Scope freeze** after round 3 — new items need `REGRESSION:` + `EVIDENCE:` | Late-arriving "one more thought" |
 | **Round cap** (8) | Unbounded conversation. Hitting it is a *result*: "no convergence" |
 | **`BLOCKED` is a valid verdict** | Two models splitting the difference on something only you can decide |
-| **Territory** — designer never edits code, engineer never edits `DESIGN.md` | Either side quietly rewriting the other's work instead of arguing |
 
 The full rationale, with the multi-agent research the rules are drawn from,
 is in [PROTOCOL.md](PROTOCOL.md).
@@ -87,8 +89,8 @@ Update later with `git -C ~/.claude/skills/duet pull`. Uninstall by deleting
 `~/.claude/skills/duet` and `~/.duet`.
 
 Then start a Claude Code session and type `/duet`. Claude reads `SKILL.md`,
-which tells it how to drive the relay — you never type a `duet` command
-yourself.
+which tells it how to drive the relay — you rarely type a `duet` command
+yourself, beyond the optional `stream` / `watch` views below.
 
 > **Want to run it somewhere else?** Nothing depends on the install path except
 > the paths written in `SKILL.md`. Clone anywhere and point Claude at it, or
@@ -155,6 +157,14 @@ relays step numbers, and reports the outcome; the loop never waits on you, so
 the rest of the conversation stays free for other work. It terminates on dual
 SHIP, `BLOCKED`, or the round cap — never unbounded.
 
+If `.duet/CONTEXT.md` already exists it is used and duet says so; `--brief`
+points at a different file. Only a section with no brief at all is refused,
+and the next paragraph is why:
+
+```bash
+duet run --mission "..." --brief path/to/brief.md --repo .
+```
+
 **What you give up is context, and it is the whole ballgame.** That designer is
 a *separate conversation*. It cannot see yours. It starts cold and knows only
 what is written in `.duet/CONTEXT.md` and `DESIGN.md` at launch — and anything
@@ -204,7 +214,7 @@ Two optional terminal views, both `Ctrl-C` to stop:
 
 ```bash
 ~/.claude/skills/duet/bin/duet stream --repo .   # live: forwarded entries, $ commands, ✎ edits
-~/.claude/skills/duet/bin/duet watch  --repo .   # just the REVIEW.md entry ledger
+~/.claude/skills/duet/bin/duet watch  --repo .   # just this section's entry ledger
 ```
 
 Codex's raw reasoning is not among them, by design — see
@@ -257,7 +267,7 @@ You will rarely type these — Claude drives them — but this is the whole surf
 | `duet review --repo D [--focus F]` | One-shot read-only adversarial review |
 | `duet end --repo D` | Close the section: summary + privacy wipe |
 | `duet stream --repo D [--all]` | Follow the live dialogue feed |
-| `duet watch --repo D [--all]` | Follow the REVIEW.md ledger |
+| `duet watch --repo D [--all]` | Follow this section's entry ledger |
 | `duet progress --repo D [--follow]` | Codex's step counter (plumbing for Claude) |
 | `duet wipe` | Force a full sweep of the codex home now |
 
@@ -265,25 +275,51 @@ Useful flags on `run` / `start`: `--rounds N` (default 8), `--freeze N`
 (default 3), `--claude-model`, `--codex-model`, `--codex-net` (let Codex reach
 npm/pip), `--turn-timeout S` (default 0 = no time cap), `--no-wipe`.
 
+`--no-wipe` keeps **that section's** Codex session instead of wiping it at the
+end — useful when you want to inspect what it did. It does not switch off
+housekeeping: later sections still sweep the rest of the Codex home normally,
+and the kept session survives until you run `duet wipe`.
+
+Newer ones worth knowing:
+
+| Flag | What it does |
+| --- | --- |
+| `--brief PATH` | The section's `CONTEXT.md` source. `duet run` uses `.duet/CONTEXT.md` when it exists (announcing it) and refuses only when there is no brief at all — in background mode the brief *is* everything the designer knows. `duet start` never requires it: interactive mode writes the brief after opening the section |
+| `--design PATH` | Optional `DESIGN.md` source for the new section |
+| `--add-dir DIR` | An additional read-only context root, repeatable. For a sibling service, a shared schema package, the other roots of a multi-root workspace — anything the mission needs that `--repo` does not contain |
+| `--fresh-designer` | On `--continue`, discard the stored Claude session and cold re-seed with the full role prompt |
+| `--section SID` | With `--continue`, recover a section that an older duet archived on ROUND-CAP |
+
 ### Files a section creates
 
-```
+```text
 <your repo>/.duet/
-├── CONTEXT.md      designer-written brief for Codex — the project, cold
+├── CONTEXT.md      the brief for Codex — the project, cold. Yours, not the models'
 ├── DESIGN.md       designer-owned: vision, interfaces, acceptance criteria
-├── REVIEW.md       relay-owned, append-only: every entry, both sides
+├── REVIEW.md       the index: one line per section, pointing at its transcript
 ├── state.json      live section state (open items, round, verdicts)
-├── logs/           evidence Codex cites in EVIDENCE: lines
-└── sections/       one summary per finished section
+├── sections/       per-section transcript, summary, and archived inputs
+│   ├── <id>-REVIEW.md    that section's entries, both sides
+│   ├── <id>.md           its summary
+│   └── legacy-*-CONTEXT.md   the brief it replaced, kept not overwritten
+├── logs/<section>/ evidence Codex cites in EVIDENCE: lines, per section
+└── drafts/<section>/ designer scratch — never read as war-room context
 
 ~/.duet/
 ├── codex-home/     isolated CODEX_HOME (auth + config survive wipes)
 └── logs/<section>/ live.txt, per-round turn logs, progress.jsonl
 ```
 
-`.duet/` is worth committing — `REVIEW.md` is a genuinely good record of why
-the code looks the way it does. Add `.duet/state.json` and `.duet/logs/` to
-`.gitignore` if you'd rather not carry the churn.
+**Transcripts are per-section, behind an index.** One repo used across five
+missions had a single 134 KB `REVIEW.md` that a cold Codex re-read on every new
+section. Now each section writes its own file and `REVIEW.md` is a short index
+pointing at them, so the cold read is the current section, not the archive. A
+`REVIEW.md` written by an older duet is indexed where it lies and never
+rewritten.
+
+`.duet/` is worth committing — the transcripts are a genuinely good record of
+why the code looks the way it does. Add `.duet/state.json`, `.duet/logs/` and
+`.duet/drafts/` to `.gitignore` if you'd rather not carry the churn.
 
 ### Environment variables
 
@@ -297,6 +333,8 @@ the code looks the way it does. Add `.duet/state.json` and `.duet/logs/` to
 | `DUET_CLAUDE_EFFORT` | `max` | Designer reasoning effort |
 | `DUET_CODEX_SANDBOX` | `workspace-write` | Codex sandbox level |
 | `DUET_TURN_TIMEOUT` | `0` | Seconds per turn; 0 = no cap |
+| `DUET_LOG_RETENTION_DAYS` | `14` | Age bound on `~/.duet/logs` |
+| `DUET_LOG_MAX_MIB` | `100` | Total size bound on `~/.duet/logs` |
 | `DUET_CODEX_BIN` / `DUET_CLAUDE_BIN` | `codex` / `claude` | Binary paths |
 
 **On the designer model:** duet cannot detect which model your session is
@@ -328,6 +366,14 @@ solo account.
 - **Neither model ever reads the other's reasoning.** Trace-level
   contamination propagates errors and anchors the downstream model; only final
   entries cross.
+- **`~/.duet/logs` is bounded, and is not covered by the wipe.** The section
+  wipe clears Codex's *home*; the relay's own diagnostic logs live outside your
+  repo and hold every Codex reply and shell command it ran (never its
+  reasoning — that is filtered on arrival). Left alone they accumulate: one
+  machine reached 41 sections and 63 MB before anything pruned them. They are
+  now aged out at `DUET_LOG_RETENTION_DAYS` (14) and capped at
+  `DUET_LOG_MAX_MIB` (100), never touching an active section or anything under
+  your repo. `duet wipe` still clears the Codex home specifically.
 - **What cannot be hidden:** rate-limit consumption on a shared account, and
   whatever server-side retention OpenAI applies account-wide.
 
@@ -345,10 +391,11 @@ No network, no Codex calls, no account, no cost:
 tests/run_all.sh
 ```
 
-Six suites covering step-counter fidelity across recorded turns, step-only
+Seven suites covering step-counter fidelity across recorded turns, step-only
 relay line shapes, reasoning/command/path leak checks, lossless burst delivery
 to a late-armed monitor, section-scoped driver liveness, designer model
-fallback, and every protocol guard. They replay hand-written fixtures in the
+fallback, every protocol guard, and one regression per finding of the
+2026-08-28 review (`tests/review_fixes_test.py`). They replay hand-written fixtures in the
 exact shape `codex exec --json` emits, so a fresh clone is green with nothing
 installed but Python.
 
@@ -381,7 +428,7 @@ are in **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**.
 | [references/trigger-tests.md](references/trigger-tests.md) | Phrases `/duet` must and must not fire on |
 | `bin/duet` | The relay — one Python file, stdlib only |
 | `prompts/` | The two role prompts, designer and engineer |
-| `tests/` | Six suites; no account, no network, no cost |
+| `tests/` | Seven suites; no account, no network, no cost |
 
 ---
 

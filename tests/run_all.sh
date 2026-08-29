@@ -8,8 +8,8 @@
 # the list — run it by hand against one log when a step looks missing.
 cd "$(dirname "$0")" || exit 1
 fail=0
-for t in verify_duet codex_findings_test follow_test prime_test fallback_test \
-         integration_test; do
+for t in verify_duet codex_findings_test review_fixes_test follow_test \
+         prime_test fallback_test integration_test; do
   printf '%-24s ' "$t:"
   if out=$(python3 _run_with_timeout.py 300 "$t.py" 2>&1); then
     echo "$out" | tail -1

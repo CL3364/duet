@@ -9,13 +9,27 @@ models to behave.
 
 - One **section** = one mission = one bounded piece of work.
 - Rounds alternate designer → engineer. Every turn ends in exactly one
-  review entry appended to `.duet/REVIEW.md` by the relay (never by the
-  models directly), so the transcript format never drifts.
-- `DESIGN.md` is designer-owned; implementation files are engineer-owned.
-  Neither touches the other's territory — cross-territory requests travel
-  as OPEN items.
+  review entry, appended by the relay (never by the models directly) to that
+  section's own transcript under `.duet/sections/`, so the format never
+  drifts. `.duet/REVIEW.md` is the index over those transcripts: the history
+  stays discoverable without every new section paying to re-read it.
+- `DESIGN.md` and the brief are designer-owned; implementation files are
+  engineer-owned. Neither touches the other's territory — cross-territory
+  requests travel as OPEN items. This one is a **convention carried by the
+  prompts**, not a relay check. Enforcing it mechanically was tried and
+  removed: it cost a quarter of the relay, never caught a real violation, and
+  produced its own crop of false accusations. The diff is the honest check.
 
 ## Entry grammar (enforced)
+
+Structured lines act only at the start of a line, with nothing before them.
+Anything indented, fenced, or quoted is inert — a directive shown as an example
+cannot open or close an item, satisfy evidence, or supply a verdict. The
+instruction sheet the models receive is written flush-left for exactly this
+reason: it must teach the shape the relay accepts, or it manufactures bounces.
+One exception: a fence wrapping the **entire** entry is treated as a wrapper
+and unwrapped, since "emit exactly one entry" is an instruction that invites
+exactly that.
 
 ```text
 <prose: conclusion first, evidence, caveat, next action — no length cap,
@@ -47,7 +61,9 @@ brevity rules make GPT-5.6 over-correct). Length is steered instead:
 - **Scope freeze**: after round 3 (default), new OPEN items need
   REGRESSION + EVIDENCE. No late-arriving "one more thought".
 - **Round cap**: 8 (default). Hitting it is a result ("no convergence"),
-  reported to the human — not a license to keep going.
+  reported to the human — not a license to keep going. The section state is
+  kept, so raising the budget or closing out are both real options rather than
+  advice that fails.
 - **Termination**: both sides SHIP with zero open items → section over,
   summary written, Codex context wiped.
 
@@ -61,8 +77,10 @@ brevity rules make GPT-5.6 over-correct). Length is steered instead:
 - **No shipping over your own objections**: SHIP while any item you raised
   is still open bounces with the reason spelled out.
 - **Deadlock is a feature**: if evidence can't settle it, the verdict is
-  BLOCKED and the human decides. Two VPs escalating beats two models
-  splitting the difference.
+  BLOCKED, the section stops, and the human decides. Two VPs escalating beats
+  two models splitting the difference — and stopping immediately is the point,
+  because the answer is not one either model can produce.
+
 
 ## Tone
 

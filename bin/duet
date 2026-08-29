@@ -2,8 +2,8 @@
 """duet — Claude (designer) <-> Codex (engineer) executive relay.
 
 Two peers, one war room: .duet/DESIGN.md (designer-owned), the repo
-(engineer-owned), .duet/REVIEW.md (relay-owned, append-only). The relay
-mechanically enforces the conversation protocol:
+(engineer-owned), and a relay-owned per-section transcript linked from the
+.duet/REVIEW.md index. The relay mechanically enforces the protocol:
 
   - density-steered entries, no hard caps (anti over-conversation)
   - CLOSE requires EVIDENCE; SHIP forbidden while your own items are open
@@ -13,11 +13,14 @@ mechanically enforces the conversation protocol:
 
 Privacy: Codex runs in a dedicated CODEX_HOME (~/.duet/codex-home), never
 ~/.codex. Its sessions/history are wiped at the end of every section, so the
-only durable record is local files in the repo. Nothing is ever sent to Codex
-cloud; exec-mode CLI sessions do not appear in the ChatGPT web UI.
+durable section record is local files in the repo. Diagnostic dialogue/command
+logs outside the repo are retained for 14 days and capped at 100 MiB by default;
+reasoning is never written to them. Nothing is ever sent to Codex cloud;
+exec-mode CLI sessions do not appear in the ChatGPT web UI.
 """
 import argparse
 import base64
+import contextlib
 import fcntl
 import json
 import os
@@ -55,16 +58,22 @@ How to write the prose (no length limit — density is the rule):
   silence is agreement. Judge claims by their content and evidence, not by
   who said them or how confidently.
 
-Structured lines (each on its own line, where applicable):
-    OPEN-{NEXT_ID}: <new contention that changes behavior, correctness, cost, or security>
-    CLOSE OPEN-<id>          (only items you yourself raised)
-    EVIDENCE: <verifiable: test log path, measurement, spec/file:line>
-    REGRESSION: <required to justify new OPEN items after the freeze round>
-    NITS: <non-blocking polish; may never block SHIP>
+Structured lines. Each starts at the very beginning of its own line, with no
+indentation and nothing before it — an indented or quoted copy is treated as an
+example and has no effect:
+
+OPEN-{NEXT_ID}: <new contention that changes behavior, correctness, cost, or security>
+OPEN-{NEXT_ID_PLUS_ONE}: <a second one, if needed; use the next unused id>
+CLOSE OPEN-<id>
+EVIDENCE: <verifiable: test log path, measurement, spec/file:line>
+REGRESSION: <required to justify new OPEN items after the freeze round>
+NITS: <non-blocking polish; may never block SHIP>
+
 Last line, exactly one of:
-    VERDICT: SHIP
-    VERDICT: CONTINUE
-    VERDICT: BLOCKED: <the one decision only the human can make>
+
+VERDICT: SHIP
+VERDICT: CONTINUE
+VERDICT: BLOCKED: <the one decision only the human can make>
 
 Structural invariants (relay-enforced; violations bounce back):
 - CLOSE requires an EVIDENCE line in the same entry.
@@ -72,12 +81,20 @@ Structural invariants (relay-enforced; violations bounce back):
   agreement and the relay rejects the entry.
 - Filler courtesies ("great point", "you're absolutely right", thanks,
   apologies) bounce.
+- New OPEN ids are relay-assigned: start at the id shown above and increment
+  by one for each additional item in the same entry; never repeat or skip one.
 
 Verdict decision rule: after your review, ask whether the mission is now met
 with evidence in hand. If yes, SHIP — do not manufacture commentary to seem
 thorough. If a needed fact is missing, name it instead of padding. If
 evidence cannot settle a disagreement, BLOCKED beats another round of prose."""
 
+# Structured lines are recognized only at column 0, and indented blocks stay
+# inert. The earlier attempt to tolerate leading whitespace — so that an entry
+# copying OUTPUT_CONTRACT's own indented examples would not bounce — broke the
+# rule that quoted material cannot act: an entry illustrating "you could write:
+#     CLOSE OPEN-3" then actually closed OPEN-3. The contract is de-indented
+# instead, so what the models are shown is exactly what the relay accepts.
 VERDICT_RE = re.compile(r"^VERDICT:\s*(SHIP|CONTINUE|BLOCKED:?\s*.*?)\s*$", re.M)
 RAISE_RE = re.compile(r"^OPEN-(\d+):\s*(.+)$", re.M)
 CLOSE_RE = re.compile(r"^CLOSE\s+OPEN-(\d+)\s*$", re.M)
@@ -85,6 +102,15 @@ EVID_RE = re.compile(r"^EVIDENCE:\s*\S", re.M)
 REGR_RE = re.compile(r"^REGRESSION:\s*\S", re.M)
 BANNED = ["great point", "great question", "you're absolutely right",
           "you are absolutely right", "thanks for", "thank you"]
+STRUCTURED_RE = re.compile(
+    r"^(?:OPEN-\d+:|CLOSE\s+OPEN-\d+\s*$|EVIDENCE:|REGRESSION:|NITS:|"
+    r"VERDICT:)")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+INLINE_LITERAL_RE = re.compile(
+    r"`[^`]*`|\"(?:[^\"\\]|\\.)*\"|“[^”]*”|‘[^’]*’")
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 # Codex reports plan/thinking progress with step markers ("step 3/7",
 # "step 3 of 7"). Only these numbers are ever extracted from its reasoning —
@@ -119,26 +145,144 @@ def die(msg, code=1):
 
 # ---------------- protocol guards ----------------
 
+def unwrap_entry(lines):
+    """Strip a fence that encloses the WHOLE entry; leave partial fences alone.
+
+    Asked for "exactly one review entry, nothing else", a model reasonably
+    often emits that entry inside a single code fence — and the bounce prompt
+    ("Resubmit the corrected entry only") makes it likelier on the retry than
+    on the first attempt, which is the attempt with no retry left. Masking such
+    a fence blanks the verdict and kills the turn with the code already on
+    disk. An outer wrapper is therefore unwrapped and its body read normally.
+    A fence that opens or closes partway through an entry is a real quotation
+    and is left masked.
+    """
+    idx = [i for i, line in enumerate(lines) if line.strip()]
+    if len(idx) < 2:
+        return lines
+    first, last = idx[0], idx[-1]
+    fm, lm = FENCE_RE.match(lines[first]), FENCE_RE.match(lines[last])
+    if not (fm and lm and fm.group(1)[0] == lm.group(1)[0]):
+        return lines
+    if lines[last].strip().strip("`~"):
+        return lines                     # closer carries text: not a wrapper
+    inner = lines[first + 1:last]
+    outer_len = len(fm.group(1))
+    for line in inner:
+        im = FENCE_RE.match(line)
+        if im and im.group(1)[0] == fm.group(1)[0] \
+                and len(im.group(1)) >= outer_len:
+            return lines                 # that fence closes the outer one
+    return [""] + inner + [""]
+
+
+def protocol_lines(text):
+    """Return top-level Markdown lines; quoted/code examples are inert.
+
+    Protocol directives are control records, not substrings. Treating fenced
+    examples or quotations as live records lets a cited rule open/close items
+    or satisfy evidence accidentally. An unclosed fence stays masked through
+    EOF, which fails closed because its trailing verdict is not visible.
+
+    Indentation is deliberately NOT a masking signal. OUTPUT_CONTRACT displays
+    every structured line — including the verdict — indented four spaces, so
+    masking indented lines would reject the exact shape the relay's own
+    instructions demonstrate. Quotation in these entries is expressed with
+    fences, blockquotes, or inline backticks, all of which are still honored.
+    """
+    visible = []
+    fence = None                      # (char, length) of the open fence
+    for raw in unwrap_entry((text or "").splitlines()):
+        fm = FENCE_RE.match(raw)
+        if fence:
+            visible.append("")
+            # CommonMark: the closer must use the same character AND be at
+            # least as long. Matching on the character alone let a ``` inside
+            # a ````-fenced block close it, so the "example" that followed
+            # became live and could close items and supply the verdict.
+            if fm and fm.group(1)[0] == fence[0] \
+                    and len(fm.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if fm:
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            visible.append("")
+            continue
+        if re.match(r"^\s*>", raw) or re.match(r"^(?: {4}|\t)", raw):
+            visible.append("")
+            continue
+        visible.append(raw)
+    return visible
+
+
+def parse_entry(text):
+    """Parse protocol records once for both validation and application."""
+    lines = protocol_lines(text)
+    clean = "\n".join(lines)
+    raised = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^OPEN-(\d+):\s*(.+)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        # normalize: OPEN-02 and OPEN-2 name the same item, and treating them
+        # as different ones reintroduces exactly the silent-loss bug the
+        # duplicate check exists to prevent
+        oid, parts = str(int(m.group(1))), [m.group(2).strip()]
+        i += 1
+        while i < len(lines) and not STRUCTURED_RE.match(lines[i]):
+            if lines[i].strip():
+                parts.append(lines[i].strip())
+            i += 1
+        raised.append((oid, " ".join(parts).strip()))
+    filler_lines = [INLINE_LITERAL_RE.sub("", line) for line in lines]
+    banned = []
+    for line in filler_lines:
+        # strip list markers AND leading markdown decoration: main matched the
+        # phrase anywhere in the entry, so "**Great point** — agreed." bounced;
+        # anchoring to line starts without this let bold text evade the ban.
+        candidate = re.sub(r"^[\s>#]*(?:[-*+]\s+)?[\s*_~`]*", "", line).lower()
+        for phrase in BANNED:
+            if re.match(re.escape(phrase) + r"\b", candidate):
+                banned.append(phrase)
+    return {"clean": clean,
+            "verdicts": VERDICT_RE.findall(clean),
+            "raised": raised,
+            "closed": [str(int(x)) for x in CLOSE_RE.findall(clean)],
+            "has_evidence": bool(EVID_RE.search(clean)),
+            "has_regression": bool(REGR_RE.search(clean)),
+            "banned": list(dict.fromkeys(banned))}
+
+
 def validate_entry(text, role, state):
     errs = []
-    verdicts = VERDICT_RE.findall(text)
+    parsed = parse_entry(text)
+    verdicts = parsed["verdicts"]
     if len(verdicts) != 1:
         errs.append("exactly one VERDICT line required "
                     "(VERDICT: SHIP | CONTINUE | BLOCKED: <reason>)")
-    low = text.lower()
-    for phrase in BANNED:
-        if phrase in low:
-            errs.append(f'banned filler phrase: "{phrase}"')
+    for phrase in parsed["banned"]:
+        errs.append(f'banned filler opener: "{phrase}"')
     opens = state["open_items"]
-    raised = RAISE_RE.findall(text)
-    closed = CLOSE_RE.findall(text)
-    has_evidence = bool(EVID_RE.search(text))
-    for oid, _ in raised:
+    raised = parsed["raised"]
+    closed = parsed["closed"]
+    has_evidence = parsed["has_evidence"]
+    ids = [oid for oid, _ in raised]
+    if len(ids) != len(set(ids)):
+        dupes = sorted({oid for oid in ids if ids.count(oid) > 1}, key=int)
+        errs.append("duplicate OPEN id in one entry: "
+                    + ", ".join("OPEN-" + oid for oid in dupes))
+    # Ids must be distinct and never reused. They deliberately do NOT have to
+    # run consecutively: rejecting OPEN-1 + OPEN-3 costs a whole max-effort
+    # turn on both sides to fix a cosmetic gap, and the only defect that
+    # actually loses information is a repeated id, which is caught above.
+    for oid in ids:
         if oid in opens:
             errs.append(f"OPEN-{oid} already used; next available id is "
                         f"OPEN-{state['next_open_id']}")
     if raised and state["round"] > state["freeze_round"]:
-        if not (REGR_RE.search(text) and has_evidence):
+        if not (parsed["has_regression"] and has_evidence):
             errs.append("scope is frozen: new OPEN items now require "
                         "REGRESSION: and EVIDENCE: lines")
     if closed and not has_evidence:
@@ -163,13 +307,14 @@ def validate_entry(text, role, state):
 
 
 def apply_entry(text, role, state):
-    for oid, desc in RAISE_RE.findall(text):
+    parsed = parse_entry(text)
+    for oid, desc in parsed["raised"]:
         state["open_items"][oid] = {"raiser": role, "text": desc.strip(),
                                     "status": "open"}
         state["next_open_id"] = max(state["next_open_id"], int(oid) + 1)
-    for oid in CLOSE_RE.findall(text):
+    for oid in parsed["closed"]:
         state["open_items"][oid]["status"] = "closed"
-    verdict = VERDICT_RE.search(text).group(1).strip()
+    verdict = parsed["verdicts"][0].strip()
     state["last_verdict"][role] = verdict
     state["last_entry"][role] = text
     return verdict
@@ -188,18 +333,74 @@ def dual_ship(state):
 
 # ---------------- war room files ----------------
 
+PROMPT_VERSION = 2
+REVIEW_INDEX_MARKER = "<!-- duet-section-index-v1 -->"
+DEFAULT_ROUNDS = 8
+
+
 def duet_dir(state):
     return Path(state["repo"]) / ".duet"
 
 
+def normalize_state(state):
+    """Add current fields without rewriting a legacy state file on load."""
+    sid = state.get("section", "unknown")
+    # A section written before `mode` existed defaults to interactive, not
+    # background: guessing background lets `duet run --continue` put a headless
+    # designer on a section a human was driving, silently replacing them. The
+    # wrong guess in this direction only produces a loud refusal.
+    state.setdefault("mode", "interactive")
+    state.setdefault("transcript", ".duet/REVIEW.md")
+    state.setdefault("review_index", ".duet/REVIEW.md")
+    state.setdefault("evidence_dir", ".duet/logs")
+    state.setdefault("draft", f".duet/drafts/{sid}/designer.md")
+    state.setdefault("additional_dirs", [])
+    state.setdefault("next_role", "designer")
+    state.setdefault("completed_rounds", max(0, state.get("round", 1) - 1))
+    state.setdefault("status", "active")
+    # A scalar written by the old global-newest fallback is not authoritative.
+    # Never resume or surgically delete it; the locked final sweep removes it.
+    if "codex_owned_sessions" not in state:
+        if state.get("codex_session"):
+            state["legacy_unattributed_codex"] = True
+        state["codex_owned_sessions"] = []
+        state["codex_session"] = None
+    if state.get("prompt_version") != PROMPT_VERSION:
+        state["claude_session"] = None
+        state["codex_session"] = None
+        state["prompt_version"] = PROMPT_VERSION
+    return state
+
+
+def artifact_path(state, key):
+    value = Path(state[key])
+    return value if value.is_absolute() else Path(state["repo"]) / value
+
+
+def transcript_path(state):
+    return artifact_path(state, "transcript")
+
+
+def evidence_path(state):
+    return artifact_path(state, "evidence_dir")
+
+
+def draft_path(state):
+    return artifact_path(state, "draft")
+
+
 def append_entry(state, role, text):
     header = f"\n## R{state['round']} · {role.upper()} · {now_utc()}\n\n"
-    with (duet_dir(state) / "REVIEW.md").open("a") as f:
+    with transcript_path(state).open("a") as f:
         f.write(header + text.strip() + "\n")
 
 
 def save_state(state):
-    (duet_dir(state) / "state.json").write_text(json.dumps(state, indent=2))
+    p = duet_dir(state) / "state.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(p)
 
 
 def load_state(repo):
@@ -207,29 +408,200 @@ def load_state(repo):
     if not p.exists():
         die(f"no active section in {repo} (missing {p}); run `duet start` "
             "or `duet run --mission ...` first")
-    return json.loads(p.read_text())
+    state = normalize_state(json.loads(p.read_text()))
+    # Adopt a section started before the registry existed. Log retention only
+    # protects registered sections, so a section paused across the upgrade —
+    # exactly what a BLOCKED section is — could have its diagnostic logs swept
+    # while still live in its repo. Registering on first sight fixes that
+    # without touching anything the section owns.
+    try:
+        if state.get("section") and not active_marker(state["section"]).exists():
+            register_section(state)
+    except OSError:
+        pass
+    return state
 
 
-def fresh_state(args, repo):
+def _archive_legacy_input(d, name):
+    src = d / name
+    if not src.exists():
+        return None
+    stamp = datetime.now().strftime("legacy-%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    dst = d / "sections" / f"{stamp}-{name}"
+    n = 1
+    while dst.exists():
+        dst = d / "sections" / f"{stamp}-{n}-{name}"
+        n += 1
+    src.rename(dst)
+    return dst
+
+
+def _read_input(path, label, repo=None):
+    """Read a section input. Relative paths resolve against the REPO.
+
+    Not against the process cwd: `--brief .duet/CONTEXT.md` is the form this
+    tool's own error message tells people to use, and it names a file in the
+    section's own war room. Resolving it against cwd meant that running duet
+    from anywhere other than the repo silently ingested a *different* project's
+    brief — which then went to Codex as this section's ground truth. An
+    absolute path is unaffected, and so is the common case of running from
+    inside the repo, where the two resolutions coincide.
+    """
+    if not path:
+        return None
+    p = Path(path).expanduser()
+    if not p.is_absolute() and repo is not None:
+        p = Path(repo) / p
+    p = p.resolve()
+    if not p.is_file():
+        die(f"{label} file does not exist: {p}")
+    text = p.read_text()
+    if label == "brief" and not text.strip():
+        die(f"{label} file is empty: {p}")
+    return p, text
+
+
+def prepare_section_inputs(args, repo, mode):
+    """Make current-section inputs explicit and preserve every legacy byte."""
+    d = repo / ".duet"
+    (d / "sections").mkdir(parents=True, exist_ok=True)
+    brief = _read_input(getattr(args, "brief", ""), "brief", repo)
+    design = _read_input(getattr(args, "design", ""), "design", repo)
+    if mode == "background" and brief is None:
+        # A brief already sitting at the canonical path is not "launching
+        # blind", so use it rather than failing a command that worked before.
+        # It is announced, because silently inheriting a previous section's
+        # brief is the thing worth guarding against.
+        existing = d / "CONTEXT.md"
+        if existing.is_file() and existing.read_text().strip():
+            brief = _read_input(str(existing), "brief", repo)
+            print(f"[duet] using the existing brief at {existing.relative_to(repo)}"
+                  " — pass --brief to point somewhere else")
+        else:
+            die("background mode has no brief to work from: write "
+                ".duet/CONTEXT.md or pass `--brief PATH`. The headless "
+                "designer cannot see your conversation, so the brief is "
+                "everything it knows about this project")
+
+    supplied = {"CONTEXT.md": brief, "DESIGN.md": design}
+    for name, source in supplied.items():
+        active = d / name
+        same_source = source and source[0] == active.resolve()
+        if active.exists() and not same_source:
+            archived = _archive_legacy_input(d, name)
+            print(f"[duet] preserved previous {name} as {archived}")
+        if source:
+            active.write_text(source[1])
+        elif name == "DESIGN.md":
+            active.write_text("# DESIGN\n\n_(designer-owned; written in round 1)_\n")
+        elif active.exists():
+            active.unlink()
+
+
+def ensure_review_index(d):
+    """Return the managed index without rewriting a legacy transcript.
+
+    A legacy transcript already occupies REVIEW.md, so the compatibility case
+    uses REVIEW.index.md. Replacing/moving/prefix-editing published transcripts
+    is deliberately avoided.
+    """
+    primary = d / "REVIEW.md"
+    if not primary.exists():
+        primary.write_text(f"# Duet review index\n\n{REVIEW_INDEX_MARKER}\n")
+        return primary
+    try:
+        managed = REVIEW_INDEX_MARKER in primary.read_text()
+    except OSError:
+        managed = False
+    if managed:
+        return primary
+    sidecar = d / "REVIEW.index.md"
+    if not sidecar.exists():
+        sidecar.write_text(
+            f"# Duet review index\n\n{REVIEW_INDEX_MARKER}\n\n"
+            "- Legacy transcript: [REVIEW.md](REVIEW.md) (preserved in place)\n")
+    return sidecar
+
+
+def add_review_index_entry(index, sid, mission, transcript):
+    rel = os.path.relpath(transcript, index.parent)
+    safe_mission = " ".join(mission.split())
+    with index.open("a") as f:
+        f.write(f"- [{sid} — {safe_mission}]({rel})\n")
+
+
+def archive_section_inputs(state):
+    d = duet_dir(state)
+    sid = state["section"]
+    for name in ("CONTEXT.md", "DESIGN.md"):
+        src = d / name
+        if not src.exists():
+            continue
+        dst = d / "sections" / f"{sid}-{name}"
+        shutil.copy2(src, dst)
+        src.unlink()
+
+
+def resolve_additional_dirs(values, repo):
+    roots = []
+    for raw in values or []:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = repo / p
+        p = p.resolve()
+        if not p.is_dir():
+            die(f"additional context root is not a directory: {p}")
+        if p == repo or p in [Path(v) for v in roots]:
+            continue
+        roots.append(str(p))
+    return roots
+
+
+def fresh_state(args, repo, mode="background"):
     # pid suffix: same-second launches must not share log/progress paths
     sid = datetime.now().strftime("s%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     d = repo / ".duet"
     if (d / "state.json").exists():
         die("a section is already in flight here; finish it (`duet end`), "
             "continue it (`duet run --continue`), or delete .duet/state.json")
-    (d / "sections").mkdir(parents=True, exist_ok=True)
-    design = d / "DESIGN.md"
-    if not design.exists():
-        design.write_text("# DESIGN\n\n_(designer-owned; written in round 1)_\n")
-    with (d / "REVIEW.md").open("a") as f:
-        f.write(f"\n# Section {sid} — {args.mission}\n")
-    return {"section": sid, "mission": args.mission, "round": 1,
-            "open_items": {}, "next_open_id": 1,
-            "last_entry": {}, "last_verdict": {},
-            "repo": str(repo), "rounds": args.rounds,
-            "freeze_round": args.freeze,
-            "codex_session": None, "claude_session": None,
-            "claude_model": None}  # set only once a fallback becomes sticky
+    requested_rounds = getattr(args, "rounds", None)
+    if requested_rounds is not None and requested_rounds < 1:
+        die("--rounds must be at least 1")
+    if args.freeze < 0:
+        die("--freeze cannot be negative")
+    prepare_section_inputs(args, repo, mode)
+    if mode == "background":
+        # Immutable recovery copy of the human/live-session authored brief.
+        shutil.copy2(d / "CONTEXT.md",
+                     d / "sections" / f"{sid}-CONTEXT.input.md")
+    index = ensure_review_index(d)
+    transcript = d / "sections" / f"{sid}-REVIEW.md"
+    transcript.write_text(f"# Section {sid} — {args.mission}\n")
+    add_review_index_entry(index, sid, args.mission, transcript)
+    evidence = d / "logs" / sid
+    evidence.mkdir(parents=True, exist_ok=True)
+    draft = d / "drafts" / sid / "designer.md"
+    draft.parent.mkdir(parents=True, exist_ok=True)
+    draft.touch()
+    additional = resolve_additional_dirs(getattr(args, "add_dir", []), repo)
+    rounds = requested_rounds
+    state = {"section": sid, "mission": args.mission, "round": 1,
+             "completed_rounds": 0,
+             "open_items": {}, "next_open_id": 1,
+             "last_entry": {}, "last_verdict": {},
+             "repo": str(repo), "rounds": rounds or DEFAULT_ROUNDS,
+             "freeze_round": args.freeze,
+             "codex_session": None, "codex_owned_sessions": [],
+             "claude_session": None, "claude_model": None,
+             "mode": mode, "status": "active",
+             "next_role": "designer",
+             "transcript": os.path.relpath(transcript, repo),
+             "review_index": os.path.relpath(index, repo),
+             "evidence_dir": os.path.relpath(evidence, repo),
+             "draft": os.path.relpath(draft, repo),
+             "additional_dirs": additional,
+             "prompt_version": PROMPT_VERSION}
+    return normalize_state(state)
 
 
 # ---------------- model runners ----------------
@@ -306,19 +678,206 @@ def driver_lease_alive(section):
         probe.close()
 
 
-# Per (section, round) step bookkeeping, driver-process only. Codex can report
-# plan completion in batches, so replaying only the reported states can skip
-# intermediate steps. STEP_TRACK fills the steps completed between two reports
-# and keeps the counter monotonic when Codex rewrites its plan mid-turn (a
-# rewrite can shrink `total`).
-#
-# The step is the ONLY thing that reaches the human. Tool-call and file-edit
-# counters are intentionally omitted because repeated activity within a step
-# does not add user-actionable progress.
-# A turn with no step counter is a turn where codex ignored its plan tool —
-# fix that in prompts/engineer.md, not by padding this feed.
+# ---------------- active sections and log retention ----------------
+
+def active_dir():
+    return DUET_HOME / "active-sections"
+
+
+def active_marker(section):
+    return active_dir() / f"{section}.json"
+
+
+@contextlib.contextmanager
+def active_registry_lock():
+    DUET_HOME.mkdir(parents=True, exist_ok=True)
+    lock = (DUET_HOME / "active-sections.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def _write_marker(state, ephemeral=False, preserve=False):
+    active_dir().mkdir(parents=True, exist_ok=True)
+    data = {"section": state["section"], "repo": state.get("repo", ""),
+            "pid": os.getpid(), "ephemeral": ephemeral,
+            "mode": state.get("mode", "review" if ephemeral else "background"),
+            "preserve": preserve,
+            "owned_sessions": state.get("codex_owned_sessions", [])}
+    p = active_marker(state["section"])
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(p)
+
+
+def register_section(state, ephemeral=False, preserve=False):
+    with active_registry_lock():
+        _write_marker(state, ephemeral=ephemeral, preserve=preserve)
+
+
+def refresh_section_marker(state, preserve=False):
+    with active_registry_lock():
+        old = {}
+        p = active_marker(state["section"])
+        try:
+            old = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+        _write_marker(state, ephemeral=old.get("ephemeral", False),
+                      preserve=preserve or old.get("preserve", False))
+
+
+def marker_is_live(data):
+    if data.get("preserve"):
+        return True
+    if data.get("ephemeral"):
+        try:
+            os.kill(int(data.get("pid")), 0)
+            return True
+        except (OSError, TypeError, ValueError):
+            return False
+    try:
+        p = Path(data["repo"]) / ".duet" / "state.json"
+        state = json.loads(p.read_text())
+        return state.get("section") == data.get("section")
+    except (OSError, KeyError, json.JSONDecodeError):
+        return False
+
+
+def active_section_ids_locked(exclude="", running_only=False):
+    """Sections the registry still considers live.
+
+    `running_only` drops sections kept alive solely by --no-wipe. Those must
+    keep their own sessions and logs, but they must not defer the global
+    sweep: a preserved marker never expires, so counting it as an active
+    section meant one --no-wipe run silently suppressed the automatic sweep
+    for every later section, and conversation-derived state accumulated in the
+    codex home indefinitely.
+    """
+    active_dir().mkdir(parents=True, exist_ok=True)
+    live = []
+    for p in active_dir().glob("*.json"):
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            p.unlink(missing_ok=True)
+            continue
+        if not marker_is_live(data):
+            p.unlink(missing_ok=True)
+            continue
+        if running_only and data.get("preserve"):
+            continue
+        if data.get("section") != exclude:
+            live.append(data.get("section"))
+    return live
+
+
+def preserved_session_ids():
+    """Rollout ids that --no-wipe sections asked to keep."""
+    keep = []
+    active_dir().mkdir(parents=True, exist_ok=True)
+    for p in active_dir().glob("*.json"):
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("preserve"):
+            keep += [sid for sid in data.get("owned_sessions") or []
+                     if isinstance(sid, str) and UUID_RE.match(sid)]
+    return list(dict.fromkeys(keep))
+
+
+def active_section_ids():
+    with active_registry_lock():
+        return active_section_ids_locked()
+
+
+def _env_int(name, default):
+    try:
+        return max(0, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+LOG_RETENTION_DAYS = _env_int("DUET_LOG_RETENTION_DAYS", 14)
+LOG_MAX_MIB = _env_int("DUET_LOG_MAX_MIB", 100)
+
+
+def _log_dir_stats(path):
+    if path.is_symlink():
+        st = path.lstat()
+        return st.st_mtime, 0
+    newest, size = path.stat().st_mtime, 0
+    for base, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink()]
+        for name in files:
+            p = Path(base) / name
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            newest = max(newest, st.st_mtime)
+            if not p.is_symlink():
+                size += st.st_size
+    return newest, size
+
+
+def prune_external_logs(protect=()):
+    """Bound diagnostic logs by age and aggregate size; never touch repo logs."""
+    root = DUET_HOME / "logs"
+    if not root.is_dir():
+        return []
+    protected = set(protect) | set(active_section_ids())
+    rows = []
+    for path in root.iterdir():
+        if not (path.is_dir() or path.is_symlink()):
+            continue
+        try:
+            newest, size = _log_dir_stats(path)
+        except OSError:
+            continue
+        rows.append([path, newest, size])
+    removed = []
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+
+    def remove(row):
+        path = row[0]
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path)
+        removed.append(path.name)
+
+    if LOG_RETENTION_DAYS:
+        for row in list(rows):
+            if row[0].name not in protected and row[1] < cutoff:
+                remove(row)
+                rows.remove(row)
+    limit = LOG_MAX_MIB * 1024 * 1024
+    if limit:
+        total = sum(row[2] for row in rows)
+        for row in sorted(rows, key=lambda r: r[1]):
+            if total <= limit:
+                break
+            if row[0].name in protected:
+                continue
+            remove(row)
+            total -= row[2]
+    return removed
+
+
 STEP_TRACK = {}
 LAST_LINE = {}
+
+# Paths codex itself reported editing this turn, from its file_change events.
+# Interactive sections run the designer concurrently with the engineer's turn —
+# duet explicitly tells it to — so a before/after diff of the repo attributes
+# the designer's own edits to the engineer. Codex's reported edits are per-actor
+# and cannot be contaminated that way; they corroborate war-room findings that
+# the interval alone cannot attribute. Keyed by (section, round).
 
 
 def _pkey(state):
@@ -386,16 +945,17 @@ def note_step(state, step, total):
     tr["step"], tr["total"] = step, total
 
 
-def newest_codex_session():
-    root = CODEX_HOME / "sessions"
-    if not root.is_dir():
-        return None
-    files = sorted(root.rglob("rollout-*.jsonl"),
-                   key=lambda p: p.stat().st_mtime)
-    if not files:
-        return None
-    m = re.search(r"rollout-.+-([0-9a-f-]{36})\.jsonl$", files[-1].name)
-    return m.group(1) if m else None
+def claim_codex_session(state, session_id):
+    """Persist ownership from this child's authoritative thread.started event."""
+    if not isinstance(session_id, str) or not UUID_RE.match(session_id):
+        return False
+    owned = state.setdefault("codex_owned_sessions", [])
+    if session_id not in owned:
+        owned.append(session_id)
+    state["codex_session"] = session_id
+    if active_marker(state["section"]).exists():
+        refresh_section_marker(state)
+    return True
 
 
 def render_event(state, line):
@@ -428,8 +988,7 @@ def render_event(state, line):
             note_step(state, st[0], st[1])
         return
     if t == "thread.started":
-        if not state.get("codex_session"):
-            state["codex_session"] = ev.get("thread_id")
+        claim_codex_session(state, ev.get("thread_id"))
         emit(f"  [codex session {str(ev.get('thread_id'))[:13]}…]")
     elif t == "item.started" and it == "command_execution":
         emit(f"  $ {item.get('command', '')}")
@@ -480,29 +1039,49 @@ def is_reasoning_line(line):
     return "reasoning" in str(item.get("type", ""))
 
 
+CODEX_STALE_SESSION_RE = re.compile(
+    r"session.*(?:not found|does not exist|invalid)|rollout.*not found|"
+    r"failed to (?:load|resume)", re.I)
+
+
+def _prompt_for(prompt, resumed):
+    if isinstance(prompt, dict):
+        return prompt["resumed" if resumed else "cold"]
+    return prompt
+
+
 def run_codex(state, args, prompt):
     CODEX_HOME.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CODEX_HOME=str(CODEX_HOME))
     log = log_path(state, f"r{state['round']}-engineer.log")
     msg = log.with_suffix(".last.txt")
-    msg.unlink(missing_ok=True)
-    # codex-cli >= 0.144: exec-level flags must precede the `resume` subcommand
-    # (`codex exec resume` itself only accepts -c/--last/session args).
-    cmd = [args.codex_bin, "exec", "--json",
-           "--skip-git-repo-check", "-s", args.codex_sandbox,
-           "-C", state["repo"], "--output-last-message", str(msg)]
-    if args.codex_model:
-        cmd += ["-m", args.codex_model]
-    if args.codex_net:
-        cmd += ["-c", "sandbox_workspace_write.network_access=true"]
-    if state.get("codex_session"):
-        cmd += ["resume", state["codex_session"]]
-    cmd += [prompt]
+    last_rc = None
+    last_problem = ""
     for attempt in (1, 2):
+        msg.unlink(missing_ok=True)
+        resume_id = state.get("codex_session")
+        # Rebuild for every attempt: if attempt 1 opened a thread before
+        # failing, attempt 2 must resume that exact thread rather than orphan it.
+        # exec-level flags precede the resume subcommand on codex-cli >= 0.144.
+        cmd = [args.codex_bin, "exec", "--json",
+               "--skip-git-repo-check", "-s", args.codex_sandbox,
+               "-C", state["repo"], "--output-last-message", str(msg)]
+        if args.codex_model:
+            cmd += ["-m", args.codex_model]
+        if args.codex_net:
+            cmd += ["-c", "sandbox_workspace_write.network_access=true"]
+        if resume_id:
+            cmd += ["resume", resume_id]
+        cmd += [_prompt_for(prompt, bool(resume_id))]
         progress_reset(state)  # a retry re-plans from step 1
         progress_update(state, kind="status", step=None, total=None,
                         status="thinking")
         timed_out = [False]
+        seen_threads = []
+        try:
+            log_start = len(log.read_text())
+        except OSError:
+            log_start = 0
         with log.open("a") as lf:
             lf.write(f"--- attempt {attempt} ---\n")
             # stdin=DEVNULL: codex exec concatenates piped stdin into the prompt
@@ -522,6 +1101,14 @@ def run_codex(state, args, prompt):
                 for line in proc.stdout:
                     if not is_reasoning_line(line):
                         lf.write(line)
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        event = {}
+                    if isinstance(event, dict) and event.get("type") == "thread.started":
+                        tid = event.get("thread_id")
+                        if claim_codex_session(state, tid):
+                            seen_threads.append(tid)
                     render_event(state, line)
                 rc = proc.wait()
             finally:
@@ -530,20 +1117,40 @@ def run_codex(state, args, prompt):
         if timed_out[0]:
             progress_update(state, status="turn-failed")
             raise TurnError(f"codex turn exceeded {args.turn_timeout}s")
-        if rc == 0 and msg.exists():
-            break
-        if attempt == 2:
-            progress_update(state, status="turn-failed")
-            hint = ""
-            if rc in (137, -9):
-                hint = (" (exit 137 = SIGKILL: if this is running inside "
-                        "another sandbox, run duet from a plain terminal or "
-                        "set DUET_CODEX_SANDBOX=danger-full-access)")
-            raise TurnError(f"codex exec failed twice, exit {rc}{hint}; "
-                            f"log: {log}")
-    if not state.get("codex_session"):
-        state["codex_session"] = newest_codex_session()
-    return msg.read_text().strip()
+        try:
+            attempt_blob = log.read_text()[log_start:]
+        except OSError:
+            attempt_blob = ""
+        mismatch = bool(resume_id and seen_threads
+                        and any(tid != resume_id for tid in seen_threads))
+        missing_identity = not seen_threads
+        if rc == 0 and msg.exists() and not mismatch and not missing_identity:
+            return msg.read_text().strip()
+        last_rc = rc
+        if mismatch:
+            last_problem = ("resume returned a different thread id; cold "
+                            "re-seed required")
+            state["codex_session"] = None
+        elif resume_id and (missing_identity or
+                            CODEX_STALE_SESSION_RE.search(attempt_blob)):
+            last_problem = "stored codex session could not be verified; cold re-seed required"
+            state["codex_session"] = None
+        elif not resume_id and missing_identity:
+            last_problem = "codex produced no attributable thread.started event"
+            state["codex_session"] = None
+        else:
+            last_problem = f"codex exec exited {rc}"
+        if attempt == 1 and state.get("codex_session") is None:
+            emit("[duet] codex resume was unavailable or unattributable — "
+                 "retrying cold with the full role prompt")
+    progress_update(state, status="turn-failed")
+    hint = ""
+    if last_rc in (137, -9):
+        hint = (" (exit 137 = SIGKILL: if this is running inside another "
+                "sandbox, run duet from a plain terminal or set "
+                "DUET_CODEX_SANDBOX=danger-full-access)")
+    raise TurnError(f"codex exec failed twice: {last_problem}, exit {last_rc}"
+                    f"{hint}; log: {log}")
 
 
 # The designer runs on the primary model until its usage is exhausted, then
@@ -553,6 +1160,10 @@ def run_codex(state, args, prompt):
 USAGE_LIMIT_RE = re.compile(
     r"usage limit|rate.?limit|limit reached|out of (?:usage|credits?)|"
     r"quota|insufficient (?:quota|credits?)|\b429\b", re.I)
+CLAUDE_RESEED_RE = re.compile(
+    r"no conversation found|session.*(?:not found|does not exist|invalid)|"
+    r"context window|conversation (?:is )?too long|prompt is too long|"
+    r"maximum context|DUET_RESUME_MISMATCH", re.I)
 
 
 def model_served(requested, served_ids):
@@ -565,12 +1176,14 @@ def model_served(requested, served_ids):
 def claude_once(state, args, prompt, model):
     """One designer turn. Returns (entry, None) or (None, error text)."""
     log = log_path(state, f"r{state['round']}-designer.log")
+    requested_session = state.get("claude_session")
     cmd = [args.claude_bin, "-p", "--output-format", "json",
            "--allowedTools",
-           "Read,Edit,Write,Glob,Grep,Agent,Bash(git diff:*),"
-           "Bash(git log:*),Bash(git show:*),Bash(git status:*)"]
-    if state.get("claude_session"):
-        cmd += ["--resume", state["claude_session"]]
+           "Read,Edit,Write,Glob,Grep,Agent,Bash"]
+    for root in state.get("additional_dirs", []):
+        cmd += ["--add-dir", root]
+    if requested_session:
+        cmd += ["--resume", requested_session]
     if model:
         cmd += ["--model", model]
     fb = (args.claude_fallback_model or "").strip()
@@ -580,10 +1193,9 @@ def claude_once(state, args, prompt, model):
         cmd += ["--fallback-model", fb]
     if args.claude_effort:
         cmd += ["--effort", args.claude_effort]
-    cmd += [prompt]
     try:
         r = subprocess.run(cmd, cwd=state["repo"], capture_output=True,
-                           text=True,
+                           text=True, input=prompt,
                            timeout=args.turn_timeout if args.turn_timeout > 0
                            else None)
     except subprocess.TimeoutExpired:
@@ -600,8 +1212,12 @@ def claude_once(state, args, prompt, model):
         return None, f"claude -p output was not JSON; log: {log}"
     if data.get("is_error"):
         return None, blob
-    if data.get("session_id"):
-        state["claude_session"] = data["session_id"]
+    served_session = data.get("session_id")
+    if requested_session and served_session != requested_session:
+        return None, ("DUET_RESUME_MISMATCH: requested "
+                      f"{requested_session}, received {served_session or 'none'}")
+    if served_session:
+        state["claude_session"] = served_session
     served = sorted(data.get("modelUsage") or {})
     if served and not model_served(model, served):
         emit(f"[duet] designer turn was served by {', '.join(served)}, "
@@ -612,25 +1228,39 @@ def claude_once(state, args, prompt, model):
 def run_claude(state, args, prompt):
     model = state.get("claude_model") or args.claude_model
     fallback = (args.claude_fallback_model or "").strip()
-    for attempt in (1, 2):
-        entry, err = claude_once(state, args, prompt, model)
+    reseeded = False
+    for attempt in (1, 2, 3):
+        resumed = bool(state.get("claude_session"))
+        entry, err = claude_once(state, args,
+                                 _prompt_for(prompt, resumed), model)
         if err is None:
             return entry
         exhausted = bool(USAGE_LIMIT_RE.search(err))
-        if attempt == 1 and exhausted and fallback and fallback != model:
+        if exhausted and fallback and fallback != model:
             emit(f"[duet] {model} usage is exhausted — the designer "
                  f"continues on {fallback} for the rest of this section")
             state["claude_model"] = model = fallback  # sticky: don't re-hit it
+            continue
+        if resumed and not reseeded and CLAUDE_RESEED_RE.search(err):
+            state["claude_session"] = None
+            reseeded = True
+            emit("[duet] designer session is stale or exhausted — re-seeding "
+                 "cold with the full role prompt")
             continue
         log = log_path(state, f"r{state['round']}-designer.log")
         if exhausted:
             raise TurnError(f"{model} usage is exhausted and no fallback is "
                             f"available; log: {log}")
-        raise TurnError(f"claude -p failed; log: {log}")
+        detail = next((line.strip() for line in err.splitlines()
+                       if line.strip()), "unknown error")[:200]
+        raise TurnError(f"claude -p failed ({detail}); log: {log}; recovery: "
+                        "`duet run --continue --fresh-designer`")
+    log = log_path(state, f"r{state['round']}-designer.log")
+    raise TurnError(f"claude session re-seed/fallback failed; log: {log}; "
+                    "recovery: `duet run --continue --fresh-designer`")
 
 
-def build_prompt(role, state):
-    role_file = (SKILL_DIR / "prompts" / f"{role}.md").read_text()
+def _section_state_prompt(role, state):
     other = "engineer" if role == "designer" else "designer"
     last = state["last_entry"].get(other) or "(none yet — opening turn)"
     opens = [f"  OPEN-{k} (raised by {v['raiser']}): {v['text']}"
@@ -638,22 +1268,51 @@ def build_prompt(role, state):
     frozen = ("FROZEN — new OPEN items need REGRESSION: + EVIDENCE:"
               if state["round"] > state["freeze_round"]
               else f"open until end of round {state['freeze_round']}")
-    contract = OUTPUT_CONTRACT.replace("{NEXT_ID}", str(state["next_open_id"]))
-    return f"""{role_file}
-
-=== SECTION STATE ===
+    roots = state.get("additional_dirs", [])
+    root_text = "\n".join(f"  {p} (read-only context)" for p in roots) \
+        if roots else "  none"
+    return f"""=== CURRENT SECTION STATE ===
 MISSION: {state['mission']}
 ROUND: {state['round']} of {state['rounds']} (scope {frozen})
 REPO: {state['repo']}
-WAR ROOM: .duet/DESIGN.md (designer-owned), .duet/CONTEXT.md (project &
-conversation brief — read it first if present), .duet/REVIEW.md (read-only
-to you; the relay appends your entry for you)
+CURRENT TRANSCRIPT: {state['transcript']} (section {state['section']} only;
+earlier sections in {state['review_index']} are closed history)
+BRIEF/DESIGN: .duet/CONTEXT.md (immutable in background mode),
+.duet/DESIGN.md (designer-owned)
+SECTION EVIDENCE: {state['evidence_dir']}
+ADDITIONAL CONTEXT ROOTS:
+{root_text}
 OPEN ITEMS:
 {chr(10).join(opens) if opens else '  none'}
 LATEST {other.upper()} ENTRY:
 {last}
+"""
+
+
+def build_prompt(role, state, cold=True):
+    dynamic = _section_state_prompt(role, state)
+    if not cold:
+        return f"""Continue under the role and output contract already
+established in this thread. This update supersedes the prior round state.
+
+{dynamic}
+
+Return exactly one review entry using the consecutive next OPEN id shown by
+the original contract (next id: OPEN-{state['next_open_id']})."""
+    role_file = (SKILL_DIR / "prompts" / f"{role}.md").read_text()
+    contract = OUTPUT_CONTRACT.replace("{NEXT_ID}", str(state["next_open_id"])) \
+        .replace("{NEXT_ID_PLUS_ONE}", str(state["next_open_id"] + 1))
+    return f"""{role_file}
+
+{dynamic}
 
 {contract}"""
+
+
+def prompt_bundle(role, state, correction=""):
+    suffix = f"\n\n{correction}" if correction else ""
+    return {"cold": build_prompt(role, state, cold=True) + suffix,
+            "resumed": build_prompt(role, state, cold=False) + suffix}
 
 
 def take_turn(role, state, args):
@@ -662,7 +1321,8 @@ def take_turn(role, state, args):
         emit(f"\n[claude is reviewing — round {state['round']}…]")
     else:
         emit(f"\n[codex engineering — round {state['round']}…]")
-    entry = runner(state, args, build_prompt(role, state))
+    prompts = prompt_bundle(role, state)
+    entry = runner(state, args, prompts)
     errs = validate_entry(entry, role, state)
     if errs:
         emit(f"[relay] bounced {role} entry: " + "; ".join(errs))
@@ -670,7 +1330,8 @@ def take_turn(role, state, args):
                + "\n- ".join(errs)
                + "\n\nResubmit the corrected entry only. Do not discuss the "
                  "rejection, do not apologize, do not add anything else.")
-        entry = runner(state, args, fix)
+        correction = prompt_bundle(role, state, correction=fix)
+        entry = runner(state, args, correction)
         errs = validate_entry(entry, role, state)
         if errs:
             raise TurnError(f"{role} produced a non-conformant entry twice: "
@@ -684,17 +1345,30 @@ WIPE_KEEP = {"auth.json", "config.toml", "installation_id",
              "models_cache.json", "version.json"}
 
 
-def wipe_codex_home(verbose=True):
+def wipe_codex_home(verbose=True, keep_sessions=()):
     # Allowlist, not blocklist: codex 0.144+ also writes memories_*.sqlite,
     # logs_*.sqlite, goals_*.sqlite, shell_snapshots, … — all of which can
     # carry conversation-derived content across sections.
     if CODEX_HOME.resolve() == REAL_CODEX_HOME.resolve():
         die("refusing to wipe ~/.codex — duet must use its own CODEX_HOME")
+    keep = [sid for sid in keep_sessions or [] if sid]
     removed = []
     if CODEX_HOME.is_dir():
         for target in CODEX_HOME.iterdir():
             if target.name in WIPE_KEEP:
                 continue
+            if keep and target.name == "sessions" and target.is_dir():
+                # a --no-wipe section keeps its own rollouts; everything else
+                # in the codex home is still swept
+                kept_any = False
+                for roll in list(target.rglob("rollout-*.jsonl")):
+                    if any(sid in roll.name for sid in keep):
+                        kept_any = True
+                        continue
+                    roll.unlink(missing_ok=True)
+                if kept_any:
+                    removed.append("sessions (preserved rollouts kept)")
+                    continue
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
             else:
@@ -705,38 +1379,44 @@ def wipe_codex_home(verbose=True):
               "auth and config kept")
 
 
-def other_duet_codex_running(current_section):
-    """True if a codex process from a *different* duet section is alive."""
-    try:
-        out = subprocess.run(["pgrep", "-fl", "codex exec"],
-                             capture_output=True, text=True).stdout
-    except Exception:
-        return True  # can't tell — be conservative, defer the global wipe
-    marker = str(DUET_HOME / "logs") + "/"
-    return any(marker in line and marker + current_section + "/" not in line
-               for line in out.splitlines())
+def wipe_for_section(section, session_ids, preserve=False):
+    """Delete only authoritative owned rollouts, then sweep iff registry-empty.
 
-
-def wipe_for_section(section, session_id):
-    """Surgical wipe: this section's session only; full sweep when idle.
-
-    Automatic wipes must not clobber concurrent sections (a `duet review`
-    once deleted an in-flight section's rollout mid-run). The full allowlist
-    sweep still happens whenever no other duet codex is active, so the
-    memories/logs sqlite files never outlive the last running section.
+    Registration and the global sweep share one flock, eliminating the race in
+    which a newly launched or between-turn section was invisible to pgrep.
     """
-    n = 0
-    root = CODEX_HOME / "sessions"
-    if session_id and root.is_dir():
-        for p in root.rglob(f"rollout-*{session_id}*.jsonl"):
-            p.unlink()
-            n += 1
-    if other_duet_codex_running(section):
-        emit(f"[duet] wiped this section's codex session ({n} file(s)); "
-             "another duet section is running — global sweep deferred "
-             "(it runs automatically when that section ends, or: duet wipe)")
-    else:
-        wipe_codex_home()
+    ids = [sid for sid in dict.fromkeys(session_ids or [])
+           if isinstance(sid, str) and UUID_RE.match(sid)]
+    with active_registry_lock():
+        marker = active_marker(section)
+        if preserve:
+            try:
+                data = json.loads(marker.read_text())
+            except (OSError, json.JSONDecodeError):
+                data = {"section": section, "repo": "", "ephemeral": False,
+                        "pid": os.getpid(), "owned_sessions": ids}
+            data["preserve"] = True
+            active_dir().mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps(data))
+            emit("[duet] --no-wipe kept this section's own codex session; "
+                 "later sections still sweep the rest of the codex home "
+                 "normally. Remove it with `duet wipe`.")
+            return
+        n = 0
+        root = CODEX_HOME / "sessions"
+        if root.is_dir():
+            for session_id in ids:
+                for p in root.rglob(f"rollout-*{session_id}*.jsonl"):
+                    p.unlink(missing_ok=True)
+                    n += 1
+        marker.unlink(missing_ok=True)
+        others = active_section_ids_locked(exclude=section, running_only=True)
+        if others:
+            emit(f"[duet] wiped this section's attributable codex sessions "
+                 f"({n} file(s)); {len(others)} other active section(s) keep "
+                 "the global sweep deferred")
+        else:
+            wipe_codex_home(keep_sessions=preserved_session_ids())
 
 
 def finalize(state, outcome, no_wipe=False):
@@ -746,17 +1426,24 @@ def finalize(state, outcome, no_wipe=False):
              for k, v in state["open_items"].items()] or ["- none"]
     (d / "sections" / f"{sid}.md").write_text(
         f"# {sid}\n\nMISSION: {state['mission']}\nOUTCOME: {outcome}\n"
-        f"ROUNDS USED: {state['round']}\n\n## Items\n" + "\n".join(items)
-        + f"\n\nFull transcript: REVIEW.md, section {sid}.\n")
-    codex_sid = state.get("codex_session")
-    state["codex_session"] = None
-    if outcome.startswith("BLOCKED"):
-        save_state(state)  # keep for `duet run --continue`
-    else:
-        save_state(state)
-        (d / "state.json").rename(d / "sections" / f"{sid}-state.json")
+        f"ROUNDS USED: {state.get('completed_rounds', 0)}\n\n## Items\n"
+        + "\n".join(items)
+        + f"\n\nFull transcript: {state['transcript']}.\n")
+    owned = list(state.get("codex_owned_sessions", []))
+    resumable = outcome.startswith("BLOCKED") or outcome.startswith("ROUND-CAP")
+    state["status"] = "paused" if resumable else "finished"
+    state["last_outcome"] = outcome
     if not no_wipe:
-        wipe_for_section(sid, codex_sid)
+        state["codex_session"] = None
+        state["codex_owned_sessions"] = []
+    if resumable:
+        save_state(state)
+    else:
+        archive_section_inputs(state)
+        save_state(state)
+        (d / "state.json").replace(d / "sections" / f"{sid}-state.json")
+    wipe_for_section(sid, owned, preserve=no_wipe)
+    prune_external_logs(protect=([sid] if no_wipe else []))
     print(f"[duet] OUTCOME: {outcome}  (summary: {d / 'sections' / (sid + '.md')})")
 
 
@@ -817,7 +1504,16 @@ def follow_file(path, from_start=False, transform=None):
 
 
 def review_path(repo):
-    return Path(repo).resolve() / ".duet" / "REVIEW.md"
+    root = Path(repo).resolve()
+    sp = root / ".duet" / "state.json"
+    if sp.exists():
+        try:
+            state = normalize_state(json.loads(sp.read_text()))
+            return transcript_path(state)
+        except (OSError, json.JSONDecodeError, KeyError):
+            pass
+    sidecar = root / ".duet" / "REVIEW.index.md"
+    return sidecar if sidecar.exists() else root / ".duet" / "REVIEW.md"
 
 
 def colorize(chunk):
@@ -847,46 +1543,108 @@ def cmd_stream(args):
 
 # ---------------- subcommands ----------------
 
+def restore_round_cap_state(repo, section):
+    if not re.match(r"^[A-Za-z0-9._-]+$", section or ""):
+        die("--section must be an exact section id")
+    active = repo / ".duet" / "state.json"
+    if active.exists():
+        die("cannot recover an archived section while another section is active")
+    archived = repo / ".duet" / "sections" / f"{section}-state.json"
+    summary = repo / ".duet" / "sections" / f"{section}.md"
+    if not archived.is_file() or not summary.is_file():
+        die(f"no archived state+summary found for {section}")
+    if "OUTCOME: ROUND-CAP" not in summary.read_text():
+        die("only sections archived by the historical ROUND-CAP bug can be "
+            "recovered; this section has a different terminal outcome")
+    state = normalize_state(json.loads(archived.read_text()))
+    state["repo"] = str(repo)
+    state["status"] = "paused"
+    state["codex_session"] = None
+    state["codex_owned_sessions"] = []
+    save_state(state)
+    return state
+
+
+def record_turn_entry(state, role, entry):
+    verdict = apply_entry(entry, role, state)
+    append_entry(state, role, entry)
+    save_state(state)
+    if role == "designer":
+        emit_block(f"CLAUDE → CODEX · R{state['round']}", entry)
+    emit(f"[duet] R{state['round']} · {role}: {verdict}")
+    return verdict
+
+
 def cmd_run(args):
     repo = Path(args.repo).resolve()
     if args.cont:
-        state = load_state(repo)
-        state["rounds"] = args.rounds
+        state = restore_round_cap_state(repo, args.section) if args.section \
+            else load_state(repo)
+        if state.get("mode", "background") != "background":
+            die("this is an interactive section; continue it with `duet note` "
+                "and `duet turn` rather than switching designers")
+        if args.rounds is not None:
+            if args.rounds < state["rounds"] or args.rounds < state["round"]:
+                die(f"--rounds must increase the stored total ({state['rounds']}) "
+                    f"and include current round {state['round']}; state unchanged")
+            state["rounds"] = args.rounds
+        if state["round"] > state["rounds"]:
+            die(f"section exhausted its {state['rounds']}-round budget; state "
+                f"was kept. Resume with `duet run --continue --rounds "
+                f"{state['round']}` (or higher), or close with `duet end`")
+        if args.fresh_designer:
+            state["claude_session"] = None
+            print("[duet] designer will cold-start with the full role prompt")
+        if args.add_dir:
+            state["additional_dirs"] = list(dict.fromkeys(
+                state.get("additional_dirs", [])
+                + resolve_additional_dirs(args.add_dir, repo)))
+        state["status"] = "active"
+        save_state(state)
         print(f"[duet] continuing {state['section']} at round {state['round']} "
               "(codex cold-starts from war-room files)")
     else:
         if not args.mission:
             die("--mission is required for a new section")
-        state = fresh_state(args, repo)
+        state = fresh_state(args, repo, mode="background")
         save_state(state)
         print(f"[duet] section {state['section']} started: {state['mission']}")
+    register_section(state)
+    prune_external_logs(protect=[state["section"]])
     lease = acquire_driver_lease(state["section"])
     live = live_open(state)
     emit(f"[duet] live dialogue feed: {live}\n"
          f"[duet] follow it in a VSCode terminal: duet stream --repo {repo}")
     outcome = None
     try:
-        while state["round"] <= state["rounds"]:
-            for role in ("designer", "engineer"):
-                entry = take_turn(role, state, args)
-                verdict = apply_entry(entry, role, state)
-                append_entry(state, role, entry)
-                save_state(state)
-                if role == "designer":
-                    emit_block(f"CLAUDE → CODEX · R{state['round']}", entry)
-                emit(f"[duet] R{state['round']} · {role}: {verdict}")
-                if verdict.startswith("BLOCKED"):
-                    outcome = verdict
-                    break
-            if outcome:
+        while True:
+            if state["round"] > state["rounds"]:
+                outcome = ("ROUND-CAP (no convergence; state kept — resume "
+                           f"with `duet run --continue --rounds "
+                           f"{state['round']}` or close with `duet end`)")
                 break
+            role = state.get("next_role", "designer")
+            entry = take_turn(role, state, args)
+            verdict = parse_entry(entry)["verdicts"][0].strip()
+            other = "engineer" if role == "designer" else "designer"
+            state["next_role"] = other
+            record_turn_entry(state, role, entry)
+            if verdict.startswith("BLOCKED"):
+                # BLOCKED means only a human can decide, so the fastest useful
+                # thing duet can do is stop and hand it over.
+                outcome = verdict
+                break
+            if role == "designer":
+                continue
+            state["completed_rounds"] = max(state.get("completed_rounds", 0),
+                                            state["round"])
             if dual_ship(state):
                 outcome = "SHIP"
+                save_state(state)
                 break
             state["round"] += 1
-        else:
-            outcome = "ROUND-CAP (no convergence; review REVIEW.md, then "\
-                      "`duet run --continue` or `duet end`)"
+            state["next_role"] = "designer"
+            save_state(state)
     except TurnError as e:
         outcome = f"BLOCKED: {e}"
     except KeyboardInterrupt:
@@ -900,12 +1658,19 @@ def cmd_start(args):
     repo = Path(args.repo).resolve()
     if not args.mission:
         die("--mission is required")
-    state = fresh_state(args, repo)
+    state = fresh_state(args, repo, mode="interactive")
     save_state(state)
+    register_section(state)
+    prune_external_logs(protect=[state["section"]])
     live = live_open(state)
+    brief_warning = ""
+    if not (repo / ".duet" / "CONTEXT.md").exists():
+        brief_warning = ("WARNING: no brief yet; the live designer must write "
+                         ".duet/CONTEXT.md before the first engineer turn\n")
     print(f"[duet] section {state['section']} started in {repo}\n"
           f"live feed: {live} (follow: duet stream --repo {repo})\n"
-          f"next: write .duet/DESIGN.md, then `duet note --file <entry>` "
+          f"{brief_warning}canonical draft: {state['draft']}\n"
+          f"next: write .duet/CONTEXT.md and .duet/DESIGN.md, then `duet note` "
           f"and `duet turn`")
 
 
@@ -922,46 +1687,104 @@ def enforce_round_cap(state):
 def cmd_note(args):
     state = load_state(args.repo)
     enforce_round_cap(state)
-    text = Path(args.file).read_text().strip() if args.file else args.text
+    if state.get("mode") != "interactive" and state.get("status") != "paused":
+        die("`duet note` belongs to an interactive section; this background "
+            "section is running — wait for it to pause, then record the "
+            "decision here and resume with `duet run --continue`")
+    # A paused background section is exactly where the human's answer belongs.
+    # BLOCKED means "only a human can decide this", and `duet run --continue`
+    # resumes *after* they answer — so refusing every write to a background
+    # section left the loop asking a question it had no way to receive.
+    human_answer = (state.get("mode") != "interactive"
+                    and state.get("status") == "paused")
+    # Turn order governs the two models taking turns. A human answering a
+    # paused background section is not taking a turn — they are supplying the
+    # decision the section stopped to ask for — so the ordering guards below
+    # would otherwise refuse the answer whenever the designer was the side
+    # that blocked.
+    if not human_answer:
+        if state.get("next_role", "designer") != "designer":
+            die("the engineer goes next; run `duet turn` before another "
+                "designer entry")
+    if state.get("status") == "paused":
+        state["status"] = "active"
+        register_section(state)
+    source = Path(args.file).resolve() if args.file else None
+    canonical = draft_path(state).resolve()
+    if source:
+        text = source.read_text().strip()
+    elif args.text:
+        text = args.text
+    elif canonical.is_file():
+        source = canonical
+        text = canonical.read_text().strip()
+    else:
+        text = ""
     if not text:
-        die("provide --file or --text")
+        die(f"provide --file/--text or write the canonical draft {canonical}")
     errs = validate_entry(text, "designer", state)
     if errs:
         print("[duet] entry rejected:\n- " + "\n- ".join(errs), file=sys.stderr)
         sys.exit(2)
     live_open(state)
-    verdict = apply_entry(text, "designer", state)
-    append_entry(state, "designer", text)
+    state["next_role"] = "engineer"
+    verdict = record_turn_entry(state, "designer", text)
+    if source == canonical:
+        canonical.unlink(missing_ok=True)
+        try:
+            canonical.parent.rmdir()
+        except OSError:
+            pass
+    blocked_outcome = verdict if verdict.startswith("BLOCKED") else None
     save_state(state)
-    emit_block(f"CLAUDE → CODEX · R{state['round']}", text)
-    emit(f"[duet] R{state['round']} · designer: {verdict}")
+    if blocked_outcome:
+        finalize(state, blocked_outcome)
 
 
 def cmd_turn(args):
     state = load_state(args.repo)
     enforce_round_cap(state)
+    if state.get("mode") != "interactive":
+        die("`duet turn` belongs to an interactive section; this background "
+            "section must continue with `duet run --continue`")
+    if state.get("next_role", "designer") != "engineer":
+        die("the designer goes next; record exactly one entry with `duet note`")
     if "designer" not in state["last_entry"]:
         die("designer goes first: record your entry with `duet note`")
+    state["status"] = "active"
+    register_section(state)
     lease = acquire_driver_lease(state["section"])
     live_open(state)
+    error = None
     try:
         entry = take_turn("engineer", state, args)
     except TurnError as e:
-        die(str(e))
-    verdict = apply_entry(entry, "engineer", state)
-    append_entry(state, "engineer", entry)
-    emit(f"[duet] R{state['round']} · engineer: {verdict}")
-    if dual_ship(state):
-        print("[duet] dual SHIP with no open items — run `duet end`")
-    elif verdict.startswith("BLOCKED"):
-        print("[duet] engineer is BLOCKED — human decision needed")
-    state["round"] += 1
+        error = e
+        save_state(state)  # ownership claimed before a failed entry stays recoverable
+    finally:
+        release_driver_lease(lease)
+    if error:
+        die(str(error))
+    state["next_role"] = "designer"
+    verdict = record_turn_entry(state, "engineer", entry)
+    blocked_outcome = None
+    if verdict.startswith("BLOCKED"):
+        blocked_outcome = verdict
+    else:
+        state["completed_rounds"] = max(state.get("completed_rounds", 0),
+                                        state["round"])
+        shipped = dual_ship(state)
+        state["round"] += 1
+        if shipped:
+            print("[duet] dual SHIP with no open items — run `duet end`")
     save_state(state)
+    if blocked_outcome:
+        finalize(state, blocked_outcome)
+        return
     if state["round"] > state["rounds"]:
         print(f"[duet] conversation cap reached ({state['rounds']} rounds) — "
               "next step is `duet end` (or a human-approved rounds bump in "
               ".duet/state.json)")
-    release_driver_lease(lease)
 
 
 def cmd_end(args):
@@ -980,7 +1803,10 @@ def cmd_review(args):
              "round": 1, "repo": str(repo), "mission": "adversarial review",
              "open_items": {}, "next_open_id": 1, "last_entry": {},
              "last_verdict": {}, "rounds": 1, "freeze_round": 1,
-             "codex_session": None}
+             "codex_session": None, "codex_owned_sessions": [],
+             "additional_dirs": resolve_additional_dirs(args.add_dir, repo)}
+    register_section(state, ephemeral=True)
+    prune_external_logs(protect=[sid])
     lease = acquire_driver_lease(sid)
     live_open(state)
     # reviews keep no state.json, so progress must be pinned by section id
@@ -992,6 +1818,7 @@ def cmd_review(args):
 === ONE-SHOT ADVERSARIAL REVIEW (read-only) ===
 Repo: {repo}
 Focus: {args.focus or 'the latest diff if this is a git repo, else the code as it stands'}
+Additional read-only context roots: {', '.join(state['additional_dirs']) or 'none'}
 You cannot edit files. Hunt for defects that change behavior, correctness,
 cost, or security. Steelman the existing design before condemning it; cite
 file:line for every claim; no filler, no praise. Final message: conclusion
@@ -1001,12 +1828,22 @@ VERDICT: SHIP (clean) or VERDICT: CONTINUE (issues found)."""
     try:
         run_codex(state, args, prompt)
     finally:
-        wipe_for_section(state["section"], state.get("codex_session"))
+        wipe_for_section(state["section"], state.get("codex_owned_sessions", []))
+        prune_external_logs()
         release_driver_lease(lease)
 
 
 def cmd_wipe(args):
-    wipe_codex_home()
+    with active_registry_lock():
+        wipe_codex_home()
+        markers = active_dir().glob("*.json") if active_dir().is_dir() else []
+        for p in markers:
+            try:
+                data = json.loads(p.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if data.get("preserve"):
+                p.unlink(missing_ok=True)
 
 
 def codex_login_command():
@@ -1044,6 +1881,8 @@ def cmd_status(args):
     sessions = list((CODEX_HOME / "sessions").rglob("rollout-*.jsonl")) \
         if (CODEX_HOME / "sessions").is_dir() else []
     print(f"codex sessions awaiting wipe: {len(sessions)}")
+    print(f"external logs: keep {LOG_RETENTION_DAYS} days, cap {LOG_MAX_MIB} MiB; "
+          f"active sections: {len(active_section_ids())}")
     sp = Path(args.repo).resolve() / ".duet" / "state.json"
     if sp.exists():
         s = json.loads(sp.read_text())
@@ -1367,6 +2206,9 @@ def cmd_init(args):
     for tool in ("codex", "claude"):
         if not shutil.which(tool):
             print(f"[duet] WARNING: `{tool}` not on PATH")
+    removed_logs = prune_external_logs()
+    if removed_logs:
+        print(f"[duet] pruned {len(removed_logs)} expired/over-cap log section(s)")
     print("[duet] init complete")
 
 
@@ -1396,6 +2238,8 @@ def add_common(p):
                    default=int(os.environ.get("DUET_TURN_TIMEOUT", "0")),
                    help="seconds per model turn; 0 = no time cap (default). "
                         "Pacing is bounded by the section round cap instead.")
+    p.add_argument("--add-dir", action="append", default=[], metavar="DIR",
+                   help="additional read-only context root (repeatable)")
 
 
 def main():
@@ -1409,9 +2253,21 @@ def main():
     p = sub.add_parser("run", help="autonomous section: both sides headless")
     add_common(p)
     p.add_argument("--mission", default="")
-    p.add_argument("--rounds", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=None,
+                   help="total round budget (new default: 8; on --continue, "
+                        "omission preserves the stored budget)")
     p.add_argument("--freeze", type=int, default=3)
     p.add_argument("--continue", dest="cont", action="store_true")
+    p.add_argument("--section", default="", metavar="SID",
+                   help="recover this exact legacy ROUND-CAP archive with "
+                        "--continue")
+    p.add_argument("--brief", default="", metavar="PATH",
+                   help="explicit current-section CONTEXT.md source (required "
+                        "for a new background section)")
+    p.add_argument("--design", default="", metavar="PATH",
+                   help="optional current-section DESIGN.md source")
+    p.add_argument("--fresh-designer", action="store_true",
+                   help="discard the stored Claude session and cold re-seed")
     p.add_argument("--no-wipe", action="store_true")
     p.set_defaults(fn=cmd_run)
 
@@ -1420,6 +2276,8 @@ def main():
     p.add_argument("--mission", default="")
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--freeze", type=int, default=3)
+    p.add_argument("--brief", default="", metavar="PATH")
+    p.add_argument("--design", default="", metavar="PATH")
     p.set_defaults(fn=cmd_start)
 
     p = sub.add_parser("note", help="record the live designer's entry")

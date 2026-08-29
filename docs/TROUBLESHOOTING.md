@@ -124,6 +124,45 @@ Entry length has no hard cap — it is steered by the output contract plus
 `model_verbosity = "low"` in the duet codex config. See
 [PROTOCOL.md](../PROTOCOL.md#research-notes-why-the-rules-are-shaped-this-way).
 
+### `background mode has no brief to work from`
+
+`duet run` found neither `--brief PATH` nor a non-empty `.duet/CONTEXT.md`. In
+background mode the brief *is* the designer's entire knowledge of your project
+— it cannot see your conversation — so launching without one produces a
+confident guess rather than a review. Write `.duet/CONTEXT.md`, or point at a
+file:
+
+```bash
+duet run --mission "..." --brief path/to/brief.md --repo <dir>
+```
+
+If a brief already sits at `.duet/CONTEXT.md`, duet uses it and prints
+`using the existing brief at …` so an inherited brief is never silent.
+
+Interactive `duet start` never requires one: there the flow is to open the
+section first and write the brief second, and the designer is the Claude that
+already heard you.
+
+
+
+### The designer session is stale or poisoned
+
+`claude -p --resume` against a session that no longer exists fails with
+`No conversation found with session ID`. The relay detects that, drops the
+stored id, and cold-starts a fresh thread with the full role prompt and output
+contract rather than continuing unbriefed. To force that yourself on a resume:
+
+```bash
+duet run --continue --fresh-designer --repo <dir>
+```
+
+### `~/.duet/logs` is growing
+
+It is bounded now — aged out at `DUET_LOG_RETENTION_DAYS` (14) and capped at
+`DUET_LOG_MAX_MIB` (100), skipping any active section and never touching
+anything inside your repo. Those are diagnostic logs, not the section wipe;
+`duet wipe` clears the Codex home specifically.
+
 ---
 
 ## Relay bounces
@@ -138,7 +177,7 @@ Item ids are relay-assigned and never reused. This fires when a model tries to
 `CLOSE` and re-raise a still-contested item under its original id.
 
 **Watch out:** by the time the turn fails, the code changes are already on
-disk — but no entry was recorded in `REVIEW.md` and no verdict counted. Review
+disk — but no entry was recorded in the transcript and no verdict counted. Review
 the diff before continuing. To keep contesting an item, leave it open rather
 than closing and re-raising.
 
@@ -200,7 +239,7 @@ What you can watch:
 
 ```bash
 duet stream --repo <dir>    # forwarded entries, $ commands, ✎ edits, replies
-duet watch  --repo <dir>    # the REVIEW.md entry ledger alone
+duet watch  --repo <dir>    # this section's entry ledger alone
 ```
 
 ---
@@ -215,13 +254,35 @@ One section per repo at a time. Finish it (`duet end`), continue it
 ### `conversation cap reached (8 rounds used)`
 
 The round budget is spent. Hitting it is a result — "no convergence" — not a
-prompt to keep going. Read `REVIEW.md`, then either `duet end`, or make the
-human call and raise `rounds` in `.duet/state.json`.
+prompt to keep going. The section is kept, not archived, so both ways out
+work: read the section transcript, then either close with `duet end`, or make
+the human call and raise the budget:
+
+```bash
+duet run --continue --rounds 12 --repo <dir>
+```
+
+`--rounds` must increase the stored total and include the current round; a
+value that would shrink the budget is refused and the state is left alone.
+
+### A ROUND-CAP section from an older duet says `no active section`
+
+Versions before the 2026-08-28 fix archived `state.json` on ROUND-CAP while
+telling you to run `duet run --continue` or `duet end`, both of which then died
+with `no active section`. Recover that exact section by id:
+
+```bash
+duet run --continue --section <section-id> --repo <dir>
+```
+
+It only accepts a section whose summary records `OUTCOME: ROUND-CAP`, and only
+when no other section is active in that repo.
 
 ### Resuming a dead section's items
 
 Don't. If a section was abandoned, its `OPEN` ids are spent. Start a fresh
-section; `REVIEW.md` keeps the history either way.
+section; the transcript keeps the history either way. The exception is a
+ROUND-CAP archive from an older duet — see above.
 
 ---
 

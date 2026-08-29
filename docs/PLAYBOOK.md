@@ -61,9 +61,15 @@ keep it current — Claude is told to update it whenever a decision changes.
 
 ## 3. Set territory in the mission itself
 
-The relay enforces the big one: the designer never edits implementation files,
-the engineer never edits `DESIGN.md` or `REVIEW.md`. Everything else is yours
-to declare, and it holds — say it in the mission and it lands in the prompt:
+Territory is a convention both prompts carry, not a check the relay runs: the
+designer does not edit implementation files, the engineer does not edit
+`DESIGN.md`, `CONTEXT.md` or the transcript. It was enforced mechanically for a
+while and the enforcement was removed — it cost a quarter of the relay, never
+caught a real violation, and produced false accusations of its own. Read the
+diff if it matters to you; that is the honest check.
+
+Declared territory holds well in practice — say it in the mission and it lands
+in the prompt:
 
 ```
 /duet — rework the sync queue. Codex owns src/server and src/shared only:
@@ -93,9 +99,11 @@ Every round, Claude should be doing four things:
 1. **Reading the diff itself** — `git diff` and the changed files, not Codex's
    summary of them. Codex's entry is a claim, not a result.
 2. **Re-running the evidence.** Codex's `EVIDENCE:` line points at a test log.
-   Claude runs that test. "Verified: 263/263 locally" is a contribution.
-   "The log shows 263 but the suite skips the integration tier" is a better
-   one. Repeating Codex's number back is neither.
+   Claude runs that test — in background mode too, where the headless designer
+   is given the tools to execute it rather than only to read the log Codex
+   wrote. "Verified: 263/263 locally" is a contribution. "The log shows 263 but
+   the suite skips the integration tier" is a better one. Repeating Codex's
+   number back is neither.
 3. **Bringing something Codex doesn't have** — a failure case it missed, a
    measurement, a constraint from CONTEXT.md, a competing approach with a
    reason. Claude owns the design, the acceptance criteria, and all the domain
@@ -121,11 +129,24 @@ round's acceptance checks, verifying last round's claims, or spawning subagents
 for a competing draft or an adversarial read. If you see a long quiet stretch
 punctuated only by step numbers, redirect it.
 
+**One thing it must not do in that window: edit `DESIGN.md` or the brief.**
+Codex is reading those files to build from. Changing them mid-turn means it can
+implement a spec that no longer exists, and it will spend part of an expensive
+turn working out that the file moved under it — in one observed run, a reviewer
+logged the target moving three times, re-checksummed the file nine times, and
+*dropped findings that no longer reproduced*. Reading, running tests, and
+writing evidence or drafts are all safe; spec edits wait for the turn to
+return.
+
 Two step-counter facts worth recognizing:
 
 - **"codex is thinking — no step counter yet"** means Codex ignored its plan
-  tool this turn. It's honest — the relay refuses to invent progress. Historically
-  it happens on roughly a third of turns.
+  tool this turn. It's honest — the relay refuses to invent progress. It is also
+  rare now: across 114 recorded engineer turns, full sections went from 39% of
+  turns planless in July 2026 to **1 turn in 36** in August. Where it still
+  shows up is `duet review` (5 of 9 recorded one-shot passes), which has less to
+  plan. If a normal section turn goes quiet with no counter, treat it as unusual
+  rather than expected.
 - **Steps can arrive in bursts.** Codex reports its plan in batches, so several
   lines may land at once. The relay fills in the steps it skipped over so you
   see 1, 2, 3, 4, 5 rather than 1 then 5.
@@ -146,8 +167,16 @@ another round of prose or, worse, two models splitting the difference on a
 product decision. If you watch a disagreement go three rounds without new
 evidence, tell Claude to force it: "stop arguing, take that to BLOCKED."
 
-Answer a `BLOCKED` by adding your decision to `REVIEW.md` (Claude can do it via
-`duet note`), then `duet run --continue`.
+**A `BLOCKED` verdict stops the section immediately.** That is deliberate: the
+answer is one neither model can produce, so the fastest useful thing duet can
+do is stop burning turns and hand you the question. If you think a side reached
+for it too early, that is a prompt problem — tell it so in your next entry — not
+something worth a round of machinery.
+
+
+Answer a `BLOCKED` by writing your decision as an entry and recording it with
+`duet note` — this works on a paused background section, which is exactly where
+the question came from — then `duet run --continue`.
 
 `NITS:` exists so style opinions have somewhere to go that can never block a
 SHIP. If Codex is blocking on taste, that's what the line is for.
@@ -158,8 +187,12 @@ SHIP. If Codex is blocking on taste, that's what the line is for.
 
 - **Round cap 8** (`--rounds`). Hitting it is a *result* — "no convergence" —
   reported to you, not a license to keep going. Interactive mode enforces it
-  too; `note` and `turn` refuse once the budget is spent. Only you may raise
-  it, by editing `rounds` in `.duet/state.json`.
+  too; `note` and `turn` refuse once the budget is spent. The section is
+  **kept**, not archived, so the commands the message names actually work:
+  raise the budget with `duet run --continue --rounds N` (N must increase the
+  stored total), or close with `duet end`. A section that an older duet
+  archived on ROUND-CAP can be recovered with
+  `duet run --continue --section <id>`.
 - **Scope freezes after round 3** (`--freeze`). New `OPEN` items after that
   need a `REGRESSION:` justification plus `EVIDENCE:`. This is what stops the
   late-arriving "one more thought" that turns a 4-round section into a 9-round
@@ -230,7 +263,7 @@ re-run `duet turn`. A fresh session re-reads the war-room files; nothing
 durable is lost — that's the point of keeping state in files.
 
 **A bounced entry auto-retries once.** When it does, treat the retry's content
-as authoritative; the bounced draft is not in `REVIEW.md`.
+as authoritative; the bounced draft never reaches the transcript.
 
 **Concurrent sections are safe.** Wipes are surgical — only the ending
 section's Codex session — and the full sweep runs when the last active section

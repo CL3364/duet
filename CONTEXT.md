@@ -56,8 +56,10 @@ Played by the Codex CLI. Also acts as consistency auditor over the designer's
 claims.
 
 **Territory** — the boundary between the roles. The designer does not edit
-implementation files; the engineer does not edit the design or the transcript.
-Requests across the boundary travel as open items rather than as edits.
+implementation files; the engineer does not edit the design, the brief, or the
+transcript. Requests across the boundary travel as open items rather than as
+edits. A convention the prompts carry, not a relay check — mechanical
+enforcement was built, measured, and removed as disproportionate.
 
 **Relay** — the program between the two sides. It enforces the protocol
 mechanically, appends every entry to the transcript, and is the only writer of
@@ -67,9 +69,21 @@ that transcript. Neither model writes it directly.
 design, the brief, the transcript, and the evidence logs. Survives the wipe by
 design; it is the only lasting record of a section.
 
-**Brief** — the designer-written distillation of everything the engineer cannot
-see: the goal in the user's words, constraints, and decisions already made.
-A brief, never a transcript.
+**Brief** — the distillation of everything the engineer cannot see: the goal in
+the user's words, constraints, and decisions already made. A brief, never a
+transcript. Supplied to a new section with `--brief`, and **required** in
+background mode, where it is the designer's entire knowledge of the project. In
+interactive mode the live session writes it after opening the section, because
+there the designer is the one that heard the conversation.
+
+
+**Review index** — `.duet/REVIEW.md`. One line per section pointing at that
+section's transcript. It keeps the history discoverable without making every
+new section read all of it.
+
+**Draft** — designer scratch for a section, under `.duet/drafts/`. Outside the
+war room's read surface on purpose: a superseded draft that the engineer reads
+as context is worse than no draft at all.
 
 > **Naming collision, deliberate.** The brief is stored as `.duet/CONTEXT.md`,
 > which is *not* this file. This file is the project's glossary; the brief is a
@@ -81,7 +95,10 @@ user's own Codex state, which duet reads once for credentials and never writes.
 
 **Wipe** — the destruction of a section's Codex sessions and history at section
 end, on any outcome including a crash. Credentials and configuration survive;
-conversation-derived state does not.
+conversation-derived state does not. A section wipes only the sessions it can
+prove are its own, so a concurrent section is never collateral. Distinct from
+log retention: the relay's diagnostic logs outside the repo are bounded by age
+and size rather than wiped.
 
 **Step counter** — the only signal that escapes a turn in flight: which numbered
 step of its own plan the engineer is on. Never its reasoning, never its output.
