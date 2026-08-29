@@ -85,8 +85,12 @@ brevity rules make GPT-5.6 over-correct). Length is steered instead:
 ## Tone
 
 Senior executive to a peer: direct, concrete, zero flattery, zero
-acknowledgment padding. Banned phrases ("great point", "you're absolutely
-right", thanks, apologies) are rejected by the relay, not just discouraged.
+acknowledgment padding. Four openers are rejected by the relay rather than
+merely discouraged: "great point", "great question", "you're absolutely right",
+and a "thanks for"/"thank you" opening. Apologies are asked for in the prompts
+but deliberately not enforced — the bounce message itself instructs the model
+not to apologize, and the resubmission is its last attempt, so making an
+apology fatal there would trade a tone problem for a dead turn.
 
 ## Research notes (why the rules are shaped this way)
 

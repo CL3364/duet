@@ -41,7 +41,7 @@ diff if it matters to you.)
 | **Owned items** — only whoever raised `OPEN-n` may close it | The other side "resolving" your objection by talking past it |
 | **Evidence-gated concession** — `CLOSE` without an `EVIDENCE:` line bounces | "On reflection, you're right" as a substitute for a test log |
 | **No shipping over your own objection** — `SHIP` while an item you raised is open bounces | Phantom agreement |
-| **Banned filler** — "great point", "you're absolutely right", thanks, apologies are rejected | Mutual flattery replacing review |
+| **Banned filler** — an entry opening "great point", "you're absolutely right", "thanks for", "thank you" is rejected | Mutual flattery replacing review |
 | **Scope freeze** after round 3 — new items need `REGRESSION:` + `EVIDENCE:` | Late-arriving "one more thought" |
 | **Round cap** (8) | Unbounded conversation. Hitting it is a *result*: "no convergence" |
 | **`BLOCKED` is a valid verdict** | Two models splitting the difference on something only you can decide |
@@ -306,8 +306,9 @@ Newer ones worth knowing:
 └── drafts/<section>/ designer scratch — never read as war-room context
 
 ~/.duet/
-├── codex-home/     isolated CODEX_HOME (auth + config survive wipes)
-└── logs/<section>/ live.txt, per-round turn logs, progress.jsonl
+├── codex-home/       isolated CODEX_HOME (auth + config survive wipes)
+├── active-sections/  which sections are live, so a wipe never hits another one
+└── logs/<section>/   live.txt, per-round turn logs, progress.jsonl
 ```
 
 **Transcripts are per-section, behind an index.** One repo used across five

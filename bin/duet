@@ -467,17 +467,20 @@ def prepare_section_inputs(args, repo, mode):
     (d / "sections").mkdir(parents=True, exist_ok=True)
     brief = _read_input(getattr(args, "brief", ""), "brief", repo)
     design = _read_input(getattr(args, "design", ""), "design", repo)
-    if mode == "background" and brief is None:
-        # A brief already sitting at the canonical path is not "launching
-        # blind", so use it rather than failing a command that worked before.
-        # It is announced, because silently inheriting a previous section's
-        # brief is the thing worth guarding against.
+    if brief is None:
+        # A brief already at the canonical path is adopted rather than archived,
+        # in BOTH modes. Archiving it in one and adopting it in the other meant
+        # `duet start` moved away a brief the user had just written, while
+        # `duet run` on the identical file used it. Adoption is announced, so
+        # inheriting a previous section's brief is never silent — which is the
+        # thing actually worth guarding against.
         existing = d / "CONTEXT.md"
         if existing.is_file() and existing.read_text().strip():
             brief = _read_input(str(existing), "brief", repo)
             print(f"[duet] using the existing brief at {existing.relative_to(repo)}"
-                  " — pass --brief to point somewhere else")
-        else:
+                  " — pass --brief to point somewhere else, or rewrite it if it "
+                  "belongs to an earlier section")
+        elif mode == "background":
             die("background mode has no brief to work from: write "
                 ".duet/CONTEXT.md or pass `--brief PATH`. The headless "
                 "designer cannot see your conversation, so the brief is "

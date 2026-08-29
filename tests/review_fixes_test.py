@@ -536,6 +536,45 @@ check("a pre-`mode` section defaults to interactive, not background",
 
 
 
+
+print("\nF — start and run must treat an existing brief the same way")
+# One archived it while the other adopted it, so `duet start` moved away a
+# brief the user had just written while `duet run` on the identical file used
+# it. Same file, same situation, opposite behaviour.
+for cmd in ("start", "run"):
+    br = git_repo(f"brief-{cmd}")
+    (br / ".duet" / "CONTEXT.md").write_text("MY BRIEF\n")
+    rr = subprocess.run(
+        [sys.executable, DUET, cmd, "--mission", "m", "--repo", str(br),
+         "--claude-bin", "/nonexistent"],
+        capture_output=True, text=True, timeout=120,
+        env=dict(os.environ, DUET_HOME=str(TMP)))
+    kept = (br / ".duet" / "CONTEXT.md")
+    check(f"`duet {cmd}` keeps a brief that is already there",
+          kept.is_file() and "MY BRIEF" in kept.read_text(),
+          "it was archived away instead of used")
+    check(f"`duet {cmd}` says it adopted it",
+          "using the existing brief" in (rr.stdout + rr.stderr))
+
+
+print("\nF — the docs must name the filler list the relay actually enforces")
+readme = (_duetpath.SKILL / "README.md").read_text()
+protocol = (_duetpath.SKILL / "PROTOCOL.md").read_text()
+check("no doc claims apologies are rejected when they are not",
+      not any("apolog" in t.lower().split("not enforced")[0].split(
+              "not\nrejected")[0] and "rejected" in t.lower()
+              and "apologies are rejected" in " ".join(t.split()).lower()
+              for t in (readme, protocol)),
+      "the guard table promises a rejection the relay does not make")
+for phrase in d.BANNED:
+    check(f"the relay really rejects an opener: {phrase!r}",
+          any("filler" in x for x in errs(phrase.title() + " — noted.\n"
+                                          "VERDICT: CONTINUE")))
+check("an apology is accepted, matching the corrected docs",
+      not errs("My apologies, here is the fix.\nEVIDENCE: a.py:1\n"
+               "VERDICT: CONTINUE"),
+      "if this starts bouncing, the docs must change back")
+
 print()
 print("ALL REVIEW FIXES VERIFIED" if not FAILS
       else f"{len(FAILS)} FAILED: {FAILS}")

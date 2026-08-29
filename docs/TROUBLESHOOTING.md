@@ -199,7 +199,9 @@ genuinely surfaces new scope late.
 
 ### `banned filler phrase`
 
-"Great point", "you're absolutely right", thanks, apologies. Rejected rather
+"Great point", "great question", "you're absolutely right", and a "thanks
+for"/"thank you" opening. Apologies are discouraged in the prompts but not
+rejected by the relay. Rejected rather
 than discouraged, on purpose.
 
 ---
